@@ -21,7 +21,7 @@ This firmware implements the **Omigotchi** — a personality-driven Omi device w
 |---|---|---|
 | nRF52840 Plus | — | Main MCU |
 | 1.47" IPS LCD | D2/D3 (SPI) | JD9853A display driver |
-| GT911 Touch | D7 (I2C + INT) | Capacitive touch |
+| AXS5106L Touch | D7 (I2C + INT) | Capacitive touch (I2C 0x63) |
 | PDM Mic | D0/D1 | Audio capture |
 | SD Card | D6 (SPI) | Logo/assets storage |
 | BTN_A | D19 | User button |
@@ -62,20 +62,23 @@ src/
 
 | Feature | MVP Status |
 |---|---|
-| Display | JD9853A init TODO (needs board-specific sequence) |
-| Touch | GT911 driver skeleton (needs GPIO binding) |
-| Audio | PDM capture skeleton (Opus integration in omicore) |
-| Logo | Placeholder dots (SD card loading TODO) |
-| BLE | GATT service skeleton (dynamic DB TODO) |
-| Social Battery | Core logic complete |
+| Display | ✅ JD9853A raw SPI init + framebuffer flush implemented |
+| Touch | ✅ AXS5106L I2C driver complete (0x63, 14-byte report) |
+| Audio | ⚠️ PDM capture skeleton (Opus integration in omicore) |
+| Logo | ✅ Pulsing dots (palette-based 5bpp, flushed via SPI) |
+| BLE | ❌ GATT service skeleton (dynamic DB registration needed) |
+| Social Battery | ✅ Core logic complete |
 
 ## Next Steps
 
-1. **JD9853A init sequence** — implement proper display init
-2. **Seeed_GFX2 integration** — use their library for display/touch
-3. **SD card loading** — load logo bitmap from SD
-4. **Full BLE GATT** — dynamic database with Omi protocol
-5. **Audio pipeline** — PDM → Opus encode → BLE stream
+1. **Flash test** — verify display lights up with logo animation
+2. **Touch test** — verify AXS5106L coordinates report correctly
+3. **SD card init** — `app_sd_init()` + FATFS mount for offline storage
+4. **Battery ADC** — implement `board_read_battery_mv()`
+5. **Charging** — wire BQ25100 /CHG_STATUS pin
+6. **GATT service** — dynamic registration with Omi app UUID
+7. **Opus encoding** — integrate omicore codec for audio
+8. **Personality sprites** — bitmap expressions per battery level
 
 ## References
 

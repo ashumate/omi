@@ -1,64 +1,95 @@
+/*
+ * OmiGOTCHI — AXS5106L capacitive touch driver (I2C 0x63)
+ *
+ * Reads 14-byte reports from register 0x01.
+ * Two touch points, 12-bit X/Y coordinates (big-endian).
+ */
+
 #include "display.h"
+
 #include <zephyr/drivers/i2c.h>
 #include <zephyr/drivers/gpio.h>
-#include <zephyr/sys/byteorder.h>
 
-#define GT911_I2C_ADDR    0x5D
-#define GT911_CMD_REG     0x8040
-#define GT911_STATUS_REG  0x8141
-#define GT911_DATA_REG    0x8142
-#define GT911_FINGER_CNT  0x814E
+/* AXS5106L registers */
+#define AXS5106L_REG_TOUCH_DATA  0x01
+#define AXS5106L_I2C_ADDR        0x63
+#define AXS5106L_REPORT_LEN      14
 
-static const struct device *i2c_dev;
+/* Touch I2C — try standard board labels */
+#ifdef TOUCH_I2C_1_NODE
+#define TOUCH_I2C_SPEC	I2C_DT_SPEC_GET(TOUCH_I2C_1_NODE)
+#elif defined(DT_NODELABEL(i2c1))
+#define TOUCH_I2C_SPEC	I2C_DT_SPEC_GET(DT_NODELABEL(i2c1))
+#elif defined(DT_NODELABEL(i2c_1))
+#define TOUCH_I2C_SPEC	I2C_DT_SPEC_GET(DT_NODELABEL(i2c_1))
+#else
+#error "No I2C node found for touch controller"
+#endif
+
+static const struct i2c_dt_spec i2c_touch = TOUCH_I2C_SPEC;
 static const struct device *touch_int_gpio;
+
+/* Parse 12-bit coordinate from AXS5106L format:
+ * [X_high nibble | Y_high nibble] [X_lo] [Y_lo]
+ */
+static inline uint16_t parse_coord(const uint8_t *p)
+{
+	return (uint16_t)((p[0] >> 4) | ((uint16_t)p[1] << 4));
+}
 
 int touch_init(void)
 {
-    // Get I2C device
-    i2c_dev = device_get_binding(TOUCH_I2C_DEV);
-    if (!i2c_dev) {
-        printk("Error: I2C_1 not found\n");
-        return -ENODEV;
-    }
-    
-    // Get touch interrupt GPIO (D7)
-    // TODO: Define GPIO port and pin for D7
-    // For XIAO 1.47" display, D7 maps to P1_11
-    // This needs board-specific GPIO definition
-    
-    printk("TODO: Complete touch_init with GPIO binding\n");
-    return 0;
+	if (!i2c_dt_spec_is_ready(&i2c_touch)) {
+		printk("AXS5106L: I2C not ready\n");
+		return -ENODEV;
+	}
+
+	touch_int_gpio = device_get_binding("D7");
+	if (!touch_int_gpio) {
+		printk("AXS5106L: INT (D7) GPIO not found\n");
+		return -ENODEV;
+	}
+
+	printk("AXS5106L touch driver ready (I2C 0x%02x, INT D7)\n",
+	       AXS5106L_I2C_ADDR);
+	return 0;
 }
 
 int touch_poll(touch_event_t *event)
 {
-    if (!i2c_dev || !event) return -EINVAL;
-    
-    // Read finger count
-    uint8_t count;
-    int ret = i2c_reg_read_byte(i2c_dev, GT911_I2C_ADDR, GT911_FINGER_CNT, &count);
-    if (ret) {
-        event->touched = false;
-        return ret;
-    }
-    
-    if (count == 0) {
-        event->touched = false;
-        return 0;
-    }
-    
-    // Read first finger position
-    uint8_t data[5];
-    ret = i2c_read(i2c_dev, data, 5, GT911_DATA_REG);
-    if (ret) {
-        event->touched = false;
-        return ret;
-    }
-    
-    event->touched = true;
-    // Parse X,Y from data (little-endian, 12-bit per axis)
-    event->x = data[1] | ((data[2] & 0x0F) << 8);
-    event->y = data[3] | ((data[4] & 0x0F) << 8);
-    
-    return 0;
+	if (!event)
+		return -EINVAL;
+
+	/* Read 14-byte report from register 0x01 */
+	uint8_t report[AXS5106L_REPORT_LEN];
+	uint8_t reg = AXS5106L_REG_TOUCH_DATA;
+
+	/* Write reg address, then read report */
+	int ret = i2c_write_dt(&i2c_touch, &reg, 1);
+	if (ret < 0) {
+		event->touched = false;
+		return ret;
+	}
+
+	ret = i2c_read_dt(&i2c_touch, report, sizeof(report));
+	if (ret < 0) {
+		event->touched = false;
+		return ret;
+	}
+
+	/* Touch count: low 4 bits of byte 1 */
+	uint8_t count = report[1] & 0x0F;
+	if (count == 0) {
+		event->touched = false;
+		return 0;
+	}
+
+	event->touched = true;
+
+	/* Parse first touch point (6 bytes from offset 2) */
+	uint8_t *p = &report[2];
+	event->x = (int16_t)parse_coord(p);
+	event->y = (int16_t)parse_coord(&p[2]);
+
+	return 0;
 }
