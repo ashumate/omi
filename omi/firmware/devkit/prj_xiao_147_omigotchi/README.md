@@ -31,13 +31,12 @@ This firmware implements the **Omigotchi** — a personality-driven Omi device w
 ## Build
 
 ```bash
-# Setup Zephyr
-export ZEPHYR_BASE=/path/to/zephyr
-source $ZEPHYR_BASE/zephyr-env.sh
+# Setup Zephyr environment (source is auto-set by nrfutil toolchain shell)
+# nrfutil sdk-manager toolchain launch --ncs-version v3.4.3 --shell
 
 # Build Omigotchi
 cd omi/firmware/devkit/prj_xiao_147_omigotchi
-west build --board seeed_xiao_nrf52840_147_display
+west build -b xiao_nrf52840_plus --shield seeed_xiao_display_1_47 -DCONF_FILE=prj_omigotchi.conf
 
 # Flash
 west flash
