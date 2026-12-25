@@ -4,19 +4,13 @@
  * Three threads:
  *   display (K_PRIO_COOP 4): animated logo + social battery UI
  *   audio   (K_PRIO_COOP 5): PDM mic capture
- *   main    (K_PRIO_COOP 3): state transitions, touch, BLE
- *
- * Stack sizes chosen for 256 KB nRF52840 RAM budget:
- *   display: 4096 bytes (logo + flush)
- *   audio:   3072 bytes (PDM init + buffer management)
- *   main:    4096 bytes (state machine, touch polling)
+ *   main    (K_PRIO_COOP 3): state transitions, touch, BLE, charging
  */
 
 #include <zephyr/kernel.h>
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/gatt.h>
 #include <zephyr/bluetooth/conn.h>
-#include <zephyr/bluetooth/services/bas.h>
 #include <zephyr/bluetooth/services/dis.h>
 #include <zephyr/sys/printk.h>
 #include <string.h>
@@ -43,25 +37,34 @@ static struct k_thread main_thread_data;
 #define MAIN_PRIO     K_PRIO_COOP(3)
 #define DISPLAY_PRIO  K_PRIO_COOP(4)
 #define AUDIO_PRIO    K_PRIO_COOP(5)
-#define BLE_PRIO      K_PRIO_COOP(6)
 
 /* State machine */
 typedef enum {
-    MODE_IDLE,
-    MODE_RECORDING,
-    MODE_CHARGING
+	MODE_IDLE,
+	MODE_RECORDING,
+	MODE_CHARGING
 } device_mode_t;
 
 static device_mode_t current_mode = MODE_IDLE;
+static bool prev_charging = false;
+
+/* Audio callbacks */
+static void on_audio_data(const uint8_t *opus_frame, size_t len);
+static void on_audio_state(audio_state_t state);
+
+/* Forward declarations */
+extern bool board_is_charging(void);
+extern int board_read_battery_mv(uint16_t *mv);
 
 /* ----------------------------------------------------------------
- * Display thread — animated logo + social battery UI
+ * Display thread
  * ---------------------------------------------------------------- */
 
-static void display_thread(void, void *p1, void *p2)
+static void display_thread_entry(void *p1, void *p2, void *p3)
 {
 	ARG_UNUSED(p1);
 	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
 
 	printk("Display thread started\n");
 
@@ -72,30 +75,24 @@ static void display_thread(void, void *p1, void *p2)
 	}
 
 	int dot_state = 0;
-
 	while (1) {
-		/* Clear and draw logo */
 		display_clear();
 		display_draw_logo(dot_state);
-
-		/* Flush framebuffer to display */
 		display_flush();
-
-		/* Slow pulse: 1 second per state change */
 		k_sleep(K_MSEC(333));
-
 		dot_state = (dot_state + 1) % 3;
 	}
 }
 
 /* ----------------------------------------------------------------
- * Audio thread — PDM mic capture
+ * Audio thread
  * ---------------------------------------------------------------- */
 
-static void audio_thread(void *p1, void *p2)
+static void audio_thread_entry(void *p1, void *p2, void *p3)
 {
 	ARG_UNUSED(p1);
 	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
 
 	printk("Audio thread started\n");
 
@@ -105,13 +102,9 @@ static void audio_thread(void *p1, void *p2)
 		while (1) k_sleep(K_SECONDS(1));
 	}
 
-	/* Start recording */
 	audio_start();
-
 	while (1) {
 		k_sleep(K_MSEC(100));
-
-		/* Stop when not in recording mode */
 		if (current_mode != MODE_RECORDING) {
 			audio_stop();
 		}
@@ -119,71 +112,72 @@ static void audio_thread(void *p1, void *p2)
 }
 
 /* ----------------------------------------------------------------
- * Main thread — state machine, touch, BLE
+ * Audio callback implementations
  * ---------------------------------------------------------------- */
 
-static void main_thread(void *p1, void *p2)
+static void on_audio_data(const uint8_t *opus_frame, size_t len)
+{
+	ARG_UNUSED(opus_frame);
+	ARG_UNUSED(len);
+}
+
+static void on_audio_state(audio_state_t state)
+{
+	ARG_UNUSED(state);
+}
+
+/* ----------------------------------------------------------------
+ * Main thread
+ * ---------------------------------------------------------------- */
+
+static void main_thread_entry(void *p1, void *p2, void *p3)
 {
 	ARG_UNUSED(p1);
 	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
 
 	printk("=== OmiGOTCHI starting ===\n");
 
 	social_battery_init();
+	social_battery_set_mode(false, false); /* Start idle, not charging */
 
 	while (1) {
-		/* Check for touch events */
+		bool touching = false;
+
 		touch_event_t touch;
 		if (touch_poll(&touch) == 0 && touch.touched) {
+			touching = true;
 			printk("Touch: x=%d, y=%d\n", touch.x, touch.y);
-
 			if (current_mode == MODE_RECORDING) {
 				current_mode = MODE_IDLE;
-				printk("Recording stopped (touch)\n");
+				printk("Recording stopped\n");
 			} else {
 				current_mode = MODE_RECORDING;
-				printk("Recording started (touch)\n");
+				printk("Recording started\n");
 			}
 		}
 
-		/* Check charging status */
-		if (is_charging()) {
+		/* Check charging state */
+		bool charging = board_is_charging();
+		if (charging && current_mode != MODE_CHARGING) {
 			current_mode = MODE_CHARGING;
-		} else if (current_mode == MODE_CHARGING) {
+			printk("Charging detected\n");
+		} else if (!charging && current_mode == MODE_CHARGING) {
 			current_mode = MODE_IDLE;
+			printk("Charging stopped\n");
 		}
 
-		/* Update social battery */
+		/* Wire social battery mode */
+		social_battery_set_mode(
+			current_mode == MODE_RECORDING,
+			current_mode == MODE_CHARGING
+		);
+
 		update_social_battery();
 
 		k_sleep(K_MSEC(100));
 	}
 }
-
-/* ----------------------------------------------------------------
- * Bluetooth callbacks
- * ---------------------------------------------------------------- */
-
-static void bt_connected(struct bt_conn *conn, uint8_t conn_error)
-{
-	if (conn_error) {
-		printk("Connection error: %d\n", conn_error);
-		return;
-	}
-
-	printk("Bluetooth: connected\n");
-}
-
-static void bt_disconnected(struct bt_conn *conn, uint8_t reason)
-{
-	printk("Bluetooth: disconnected (reason=%d)\n", reason);
-	bt_le_adv_start(BT_LE_ADV_CONN, NULL, 0, NULL, 0);
-}
-
-static const struct bt_conn_cb conn_callbacks = {
-	.connected = bt_connected,
-	.disconnected = bt_disconnected,
-};
 
 /* ----------------------------------------------------------------
  * Bluetooth init
@@ -199,16 +193,14 @@ static int bt_init(void)
 		return ret;
 	}
 
-	ret = bt_bas_init(NULL);
-	if (ret) return ret;
-
-	ret = bt_dis_init();
-	if (ret) return ret;
-
 	ret = omi_protocol_init();
 	if (ret) return ret;
 
-	ret = bt_le_adv_start(BT_LE_ADV_CONN, NULL, 0, NULL, 0);
+	static const struct bt_le_adv_param adv_param = {
+		.options = BT_LE_ADV_OPT_CONN,
+	};
+
+	ret = bt_le_adv_start(&adv_param, NULL, 0, NULL, 0);
 	if (ret) {
 		printk("Adv start failed (err %d)\n", ret);
 		return ret;
@@ -222,28 +214,30 @@ static int bt_init(void)
  * Main entry point
  * ---------------------------------------------------------------- */
 
-void main(void)
+int main(void)
 {
 	printk("OmiGOTCHI v1.0.0\n");
 
-	/* Initialize Bluetooth (runs before threads) */
 	bt_init();
 
-	/* Create threads */
 	k_thread_create(&display_thread_data, display_stack_area,
 			DISPLAY_STACK_SIZE,
-			display_thread, NULL, NULL, NULL,
-			DISPLAY_PRIO, K_NO_WAIT, K_FOREVER);
+			(k_thread_entry_t)display_thread_entry, NULL, NULL, NULL,
+			DISPLAY_PRIO, 0, K_FOREVER);
+	k_thread_start(&display_thread_data);
 
 	k_thread_create(&audio_thread_data, audio_stack_area,
 			AUDIO_STACK_SIZE,
-			audio_thread, NULL, NULL, NULL,
-			AUDIO_PRIO, K_NO_WAIT, K_FOREVER);
+			(k_thread_entry_t)audio_thread_entry, NULL, NULL, NULL,
+			AUDIO_PRIO, 0, K_FOREVER);
+	k_thread_start(&audio_thread_data);
 
 	k_thread_create(&main_thread_data, main_stack_area,
 			MAIN_STACK_SIZE,
-			main_thread, NULL, NULL, NULL,
-			MAIN_PRIO, K_NO_WAIT, K_FOREVER);
+			(k_thread_entry_t)main_thread_entry, NULL, NULL, NULL,
+			MAIN_PRIO, 0, K_FOREVER);
+	k_thread_start(&main_thread_data);
 
 	printk("All threads started\n");
+	return 0;
 }

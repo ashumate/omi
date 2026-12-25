@@ -3,29 +3,25 @@
 #include <zephyr/kernel.h>
 #include <stdint.h>
 
-// Social battery levels
+/* Social battery levels */
 typedef enum {
-    SOCIAL_DEAD = 0,    // 0-10%
-    SOCIAL_LOW = 1,     // 11-30%
-    SOCIAL_NORMAL = 2,  // 31-60%
-    SOCIAL_FULL = 3,    // 61-100%
+	SOCIAL_DEAD,    /* 0-10%  — dead, needs charging */
+	SOCIAL_LOW,     /* 11-30% — low, warn user */
+	SOCIAL_NORMAL,  /* 31-60% — average */
+	SOCIAL_FULL,    /* 61-100% — fully charged */
 } social_level_t;
 
-// Initialize social battery system
+/* Initialize the social battery tracker */
 void social_battery_init(void);
 
-// Update social battery based on activity
-// Call periodically from main loop
+/* Set current activity mode — call when mode changes */
+void social_battery_set_mode(bool recording, bool charging);
+
+/* Update social battery level (call periodically, e.g. every 100ms) */
 void update_social_battery(void);
 
-// Get current social level
+/* Get current social battery level enum */
 social_level_t social_battery_get_level(void);
 
-// Get percentage value
+/* Get current percentage (0-100) */
 uint8_t social_battery_get_percent(void);
-
-// Charge social battery (when idle)
-void social_battery_charge(uint8_t amount);
-
-// Drain social battery (when recording, interacting)
-void social_battery_drain(uint8_t amount);

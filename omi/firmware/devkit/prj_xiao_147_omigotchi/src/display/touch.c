@@ -3,31 +3,25 @@
  *
  * Reads 14-byte reports from register 0x01.
  * Two touch points, 12-bit X/Y coordinates (big-endian).
+ * Uses I2C1 from the board devicetree (xiao_nrf52840_plus).
  */
 
 #include "display.h"
 
+#include <zephyr/device.h>
 #include <zephyr/drivers/i2c.h>
-#include <zephyr/drivers/gpio.h>
+#include <zephyr/kernel.h>
 
 /* AXS5106L registers */
 #define AXS5106L_REG_TOUCH_DATA  0x01
 #define AXS5106L_I2C_ADDR        0x63
 #define AXS5106L_REPORT_LEN      14
 
-/* Touch I2C — try standard board labels */
-#ifdef TOUCH_I2C_1_NODE
-#define TOUCH_I2C_SPEC	I2C_DT_SPEC_GET(TOUCH_I2C_1_NODE)
-#elif defined(DT_NODELABEL(i2c1))
-#define TOUCH_I2C_SPEC	I2C_DT_SPEC_GET(DT_NODELABEL(i2c1))
-#elif defined(DT_NODELABEL(i2c_1))
-#define TOUCH_I2C_SPEC	I2C_DT_SPEC_GET(DT_NODELABEL(i2c_1))
-#else
-#error "No I2C node found for touch controller"
-#endif
-
-static const struct i2c_dt_spec i2c_touch = TOUCH_I2C_SPEC;
-static const struct device *touch_int_gpio;
+/* I2C spec — I2C1 on the XIAO nRF52840 Plus board */
+static const struct i2c_dt_spec i2c_touch = {
+	.bus = DEVICE_DT_GET(DT_NODELABEL(i2c1)),
+	.addr = AXS5106L_I2C_ADDR,
+};
 
 /* Parse 12-bit coordinate from AXS5106L format:
  * [X_high nibble | Y_high nibble] [X_lo] [Y_lo]
@@ -44,13 +38,7 @@ int touch_init(void)
 		return -ENODEV;
 	}
 
-	touch_int_gpio = device_get_binding("D7");
-	if (!touch_int_gpio) {
-		printk("AXS5106L: INT (D7) GPIO not found\n");
-		return -ENODEV;
-	}
-
-	printk("AXS5106L touch driver ready (I2C 0x%02x, INT D7)\n",
+	printk("AXS5106L touch driver ready (I2C 0x%02x)\n",
 	       AXS5106L_I2C_ADDR);
 	return 0;
 }
@@ -60,11 +48,9 @@ int touch_poll(touch_event_t *event)
 	if (!event)
 		return -EINVAL;
 
-	/* Read 14-byte report from register 0x01 */
 	uint8_t report[AXS5106L_REPORT_LEN];
 	uint8_t reg = AXS5106L_REG_TOUCH_DATA;
 
-	/* Write reg address, then read report */
 	int ret = i2c_write_dt(&i2c_touch, &reg, 1);
 	if (ret < 0) {
 		event->touched = false;
@@ -77,7 +63,6 @@ int touch_poll(touch_event_t *event)
 		return ret;
 	}
 
-	/* Touch count: low 4 bits of byte 1 */
 	uint8_t count = report[1] & 0x0F;
 	if (count == 0) {
 		event->touched = false;
@@ -86,7 +71,6 @@ int touch_poll(touch_event_t *event)
 
 	event->touched = true;
 
-	/* Parse first touch point (6 bytes from offset 2) */
 	uint8_t *p = &report[2];
 	event->x = (int16_t)parse_coord(p);
 	event->y = (int16_t)parse_coord(&p[2]);
