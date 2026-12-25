@@ -39,9 +39,10 @@ static uint8_t flush_buf[FLUSH_BUF_SIZE];
 /* GPIO DC pin — D3 = P1.01 = GPIO_1 pin 1 */
 #define LCD_DC_PIN_NUM    1  /* P1.01 = D3 */
 
-/* SPI devicetree spec — SPI_1 on the XIAO 1.47" board */
-static const struct spi_dt_spec spi_dt =
-	SPI_DT_SPEC_GET(DT_NODELABEL(spi1), SPI_OP_MODE_MASTER, 0);
+/* SPI spec — SPI_1 on the XIAO 1.47" board */
+static const struct device *spi_dev;
+static struct spi_config spi_cfg;
+static struct spi_dt_spec spi_dt;
 
 /* GPIO port — GPIO_1 on nRF52840 (port 1) */
 static const struct device *gpio_port;
@@ -115,7 +116,7 @@ static int display_flush_chunked(void)
 		/* Send this chunk over SPI */
 		struct spi_buf buf = { .buf = flush_buf, .len = len };
 		struct spi_buf_set buf_set = { .buffers = &buf, .count = 1 };
-		int ret = spi_transceive_dt(&spi_dt, &buf_set);
+		int ret = spi_transceive_dt(&spi_dt, &buf_set, NULL);
 		if (ret) {
 			printk("JD9853A: SPI flush chunk %d failed (%d)\n",
 			       chunk, ret);
@@ -137,7 +138,7 @@ static int jd9853a_send_cmd(const uint8_t *data, size_t len)
 
 	gpio_cs_set(0);
 	gpio_dc_set(0);
-	int ret = spi_transceive_dt(&spi_dt, &buf_set);
+	int ret = spi_transceive_dt(&spi_dt, &buf_set, NULL);
 	gpio_cs_set(1);
 	return ret;
 }
@@ -152,7 +153,7 @@ static int jd9853a_send_data(const uint8_t *data, size_t len)
 
 	gpio_cs_set(0);
 	gpio_dc_set(1);
-	int ret = spi_transceive_dt(&spi_dt, &buf_set);
+	int ret = spi_transceive_dt(&spi_dt, &buf_set, NULL);
 	gpio_cs_set(1);
 	return ret;
 }
@@ -247,6 +248,18 @@ int display_init(void)
 		printk("JD9853A: GPIO_1 not found\n");
 		return -ENODEV;
 	}
+	/* Manually configure SPI spec (DTS lacks spi-max-frequency on SPI1) */
+	spi_dev = device_get_binding("SPI_1");
+	if (!spi_dev) {
+		printk("JD9853A: SPI_1 not found\n");
+		return -ENODEV;
+	}
+	spi_dt.bus = spi_dev;
+	spi_dt.config = spi_cfg;
+	spi_cfg.frequency = 40000000;
+	spi_cfg.operation = SPI_OP_MODE_MASTER | SPI_MODE_CPOL | SPI_MODE_CPHA;
+	
+	spi_cfg.operation |= SPI_WORD_SET(8);
 
 	ret = gpio_pin_configure(gpio_port, LCD_CS_PIN_NUM, GPIO_OUTPUT_HIGH);
 	if (ret) {

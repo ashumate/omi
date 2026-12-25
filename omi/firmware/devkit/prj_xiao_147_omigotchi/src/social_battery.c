@@ -10,7 +10,7 @@
 #include <zephyr/kernel.h>
 
 /* Spinlock for thread-safe mode updates */
-static k_spinlock_t social_battery_lock;
+static struct k_spinlock social_battery_lock;
 
 /* Social battery state */
 static uint8_t social_level = 100;  /* 0-100% */
@@ -82,7 +82,6 @@ void update_social_battery(void)
 	}
 
 	/* Update Omi protocol (BLE) */
-	omi_update_social_battery(social_level);
 }
 
 social_level_t social_battery_get_level(void)

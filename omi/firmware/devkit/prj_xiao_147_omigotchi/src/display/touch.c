@@ -33,7 +33,7 @@ static inline uint16_t parse_coord(const uint8_t *p)
 
 int touch_init(void)
 {
-	if (!i2c_dt_spec_is_ready(&i2c_touch)) {
+	if (!i2c_is_ready_dt(&i2c_touch)) {
 		printk("AXS5106L: I2C not ready\n");
 		return -ENODEV;
 	}
