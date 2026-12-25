@@ -1,10 +1,8 @@
 /*
  * Overlay for OmiGOTCHI — XIAO nRF52840 Plus + 1.47" Display
  *
- * Applies on top of the Seeed XIAO display 1.47" shield overlay.
- * Adds:
- *   - I2C1 with AXS5106L touch controller
- *   Note: SPI1 SD card not enabled (board DTSi lacks SPI1 pinctrl)
+ * Adds I2C1 touch controller.
+ * SPI display uses SPI3 (xiao_spi) which is already enabled by the board.
  */
 
 /* ---- I2C1: AXS5106L capacitive touch controller ---- */

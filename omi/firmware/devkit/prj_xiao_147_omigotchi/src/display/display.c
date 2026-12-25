@@ -39,7 +39,7 @@ static uint8_t flush_buf[FLUSH_BUF_SIZE];
 /* GPIO DC pin — D3 = P1.01 = GPIO_1 pin 1 */
 #define LCD_DC_PIN_NUM    1  /* P1.01 = D3 */
 
-/* SPI spec — SPI_1 on the XIAO 1.47" board */
+/* SPI spec — SPI_3 on the XIAO 1.47" board */
 static const struct device *spi_dev;
 static struct spi_config spi_cfg;
 static struct spi_dt_spec spi_dt;
@@ -248,10 +248,10 @@ int display_init(void)
 		printk("JD9853A: GPIO_1 not found\n");
 		return -ENODEV;
 	}
-	/* Manually configure SPI spec (DTS lacks spi-max-frequency on SPI1) */
-	spi_dev = device_get_binding("SPI_1");
+	/* Manually configure SPI spec (DTS lacks spi-max-frequency on SPI3) */
+	spi_dev = device_get_binding("SPI_3");
 	if (!spi_dev) {
-		printk("JD9853A: SPI_1 not found\n");
+		printk("JD9853A: SPI_3 not found\n");
 		return -ENODEV;
 	}
 	spi_dt.bus = spi_dev;
