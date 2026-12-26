@@ -1,0 +1,26 @@
+/*
+ * Overlay for OmiGOTCHI — XIAO nRF52840 Plus + 1.47" Display
+ *
+ * Enables I2C1 (pinctrl from board) and PDM0.
+ * SD card SPI and display will be handled in user code.
+ */
+
+/* ---- I2C1: Touch controller ---- */
+&i2c1 {
+	status = "okay";
+
+	touch: gt911@5c {
+		compatible = "goodix,gt911";
+		reg = <0x5c>;
+		label = "TOUCH";
+		status = "okay";
+	};
+};
+
+/* ---- PDM Microphone ---- */
+&pdm0 {
+	status = "okay";
+	pinctrl-0 = <&pdm0_default>;
+	pinctrl-1 = <&pdm0_sleep>;
+	pinctrl-names = "default", "sleep";
+};

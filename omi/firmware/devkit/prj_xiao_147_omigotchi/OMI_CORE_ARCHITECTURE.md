@@ -13,18 +13,20 @@
 
 ### In Scope (This Phase)
 1. **BLE GATT Service** — Implement the Omi Gotchi service with actual data transfer (audio chunk staging + status + battery)
-2. **Local SD Card Audio Buffer** — Write Opus frames to SD card during disconnected periods
+2. **Local SD Card Audio Buffer** — Write Opus/PCM frames to SD card during disconnected periods
 3. **Status Display** — Simple on-screen status indicators (BLE, battery, memory, recording state)
 4. **Battery Monitoring** — Real ADC-based battery voltage read
 5. **Recording State Machine** — Start/stop recording, write to SD, stage audio for BLE burst
+6. **PDM Microphone Driver** — Real hardware audio capture (XIAO board PDM mic)
+7. **Sine Wave Test Tone** — Audio engine generates test tone (verification before PDM integration)
 
 ### Out of Scope (Deferring)
-- ❌ Microphone/PDM capture (hardware driver — future PDM work)
 - ❌ Touch input (AXS5106L present but unused for MVP)
 - ❌ IMU (not on this board revision anyway)
-- ❌ Personality/social battery (deferred to phase 4)
-- ❌ Opus encoding (deferred — stub audio frames to SD as raw PCM for now)
+- ❌ Personality/social battery (deferred to Phase 4)
+- ❌ Opus encoding (deferred — raw PCM 16-bit for now, PDM captures 16-bit PCM)
 - ❌ Logo sprites / animated display (simple text + indicator bars)
+- ❌ Physical form factor (Phase 3c — sketch + print)
 
 ### Design Principles
 1. **Simple is better** — This phase is about proving the core data pipeline: record → buffer → sync.
@@ -103,10 +105,10 @@ UUID:     19B20000-E8F2-537E-4F6C-D104768A1214
 
 | Char | UUID | Props | Direction | Size | Description |
 |------|------|-------|-----------|------|-------------|
-| AudioChunk | `19B20001-...` | Notify | Device→App | ≤20 bytes | One Opus frame chunk |
+| Audio Chunk | `19B20001-...` | Notify | Device→App | ≤20 bytes | One PCM frame chunk |
 | AudioMetadata | `19B20002-...` | Read | App→Device | 8 bytes | Session start/stop command |
 | DeviceStatus | `19B20003-...` | Notify+Read | Device→App | 1 byte | Status flags |
-| BatteryLevel | `19B20004-...` | Notify+Read | Device→App | 1 byte | mV value (2 bytes) or % (1 byte) |
+| BatteryLevel | `19B20004-...` | Notify+Read | Device→App | 2 bytes | mV value (LE) |
 
 ### DeviceStatus Byte Layout
 
@@ -430,6 +432,145 @@ bool board_is_charging(void) {
 
 ---
 
+## 8.7 `audio.c` — PDM Microphone Driver + Sine Wave Test
+
+This section covers the **real PDM hardware driver** (Phase 3b) and the **sine wave test tone** (verification bridge).
+
+### PDM Hardware (XIAO 1.47" Board)
+
+The Seeed XIAO 1.47" board has an integrated PDM microphone wired to `PDM0`:
+- **CLK**: D0 = P0.03
+- **DATA**: D1 = P0.04
+- **Controller**: nRF52840 NRFX_PDM peripheral
+- **Sample rate**: 16 kHz mono, 16-bit signed
+- **Gain**: Configurable (start with 0 dB, adjust if needed)
+
+### Zephyr PDM API (NRFX_PDM)
+
+```c
+/* pdm0 overlay node (already in xiao_147_omigotchi.overlay) */
+&pdm0 {
+    status = "okay";
+    pinctrl-0 = <&pdm0_default>;
+    pinctrl-1 = <&pdm0_sleep>;
+    pinctrl-names = "default", "sleep";
+};
+
+/* Key API calls */
+#include <zephyr/drivers/pdm.h>
+
+#define PDM_SAMPLES_PER_FRAME  1600   /* 100ms @ 16kHz = 1600 samples = 3200 bytes */
+
+/* PDM buffer — double buffer for continuous capture */
+static int16_t pdm_buf_a[PDM_SAMPLES_PER_FRAME];
+static int16_t pdm_buf_b[PDM_SAMPLES_PER_FRAME];
+
+/* PDM callback: called when buffer is full */
+static void pdm_callback(const struct device *pdm_dev, const struct pdm_buffer *buf) {
+    /* Convert 16-bit PDM samples → ring buffer */
+    const int16_t *samples = (const int16_t *)buf->start;
+    uint16_t count = buf->length / sizeof(int16_t);
+    audio_ring_write((const uint8_t *)samples, count * sizeof(int16_t));
+}
+
+/* Initialize PDM */
+int audio_init(audio_data_cb_t data_cb, audio_state_cb_t state_cb) {
+    const struct device *pdm = device_get_binding("PDM_0");
+    struct pdm_config cfg = {
+        .frequency = 16000,
+        .edge = PDM_EDGE_CLK_ACTIVE_HIGH,
+        .mode = PDM_MODE_STEREO,
+        .word_length = PDM_WORD_LENGTH_16,
+        .clkspersample = PDM_CLKSPERSAMPLE_80,
+        .gain = {0, 0},  /* 0dB */
+    };
+    pdm_configure(pdm, &cfg);
+    pdm_buffer_setup(pdm, (void *)pdm_buf_a, sizeof(pdm_buf_a),
+                          (void *)pdm_buf_b, sizeof(pdm_buf_b));
+    pdm_callback_set(pdm, pdm_callback);
+    return 0;
+}
+
+/* Start/Stop */
+int audio_start(void) { return pdm_start(device_get_binding("PDM_0")); }
+int audio_stop(void) { return pdm_stop(device_get_binding("PDM_0")); }
+```
+
+### PDM Buffer → Ring Buffer Flow
+
+```
+PDM Hardware (16kHz, 16-bit)
+    │ double buffer: A (3200B) / B (3200B)
+    ▼
+PDM callback (every 100ms)
+    │ int16_t* → ring buffer
+    ▼
+Audio Ring Buffer (8KB)
+    │ writes at ~3.2KB/s (continuous)
+    ▼
+SD Flush thread (every ~1-2s or when 75% full)
+    │ flushes to chunk_XXXXX.bin
+    ▼
+SD Card
+    │ chunk files at ~3-6KB each (raw 16-bit PCM)
+```
+
+**Important:** 16-bit PCM at 16kHz mono = 32 KB/s. With 8KB ring buffer, flush must happen at least every 250ms. Default flush interval: 1 second (8KB buffer, ~2.5KB/s actual PDM data rate with 20ms PDM frames).
+
+### Sine Wave Test Tone (Bridge Between Stub and PDM)
+
+Before the PDM driver is wired, the audio engine generates a 440Hz sine wave at 16kHz:
+
+```c
+/* Sine wave test tone */
+#define SINE_FREQ       440      /* Hz */
+#define SINE_RATE       16000    /* Hz */
+#define SINE_AMPLITUDE  16000    /* int16_t range: -16000 to +16000 */
+#define SINE_SAMPLES    1600     /* 100ms of audio per frame */
+
+static uint32_t sine_phase = 0;
+
+static void generate_sine_wave(int16_t *buf, uint16_t count) {
+    for (uint16_t i = 0; i < count; i++) {
+        /* sin(2π * freq * t / rate) = sin(2π * freq * phase / rate) */
+        float angle = 2.0f * M_PI * SINE_FREQ * sine_phase / SINE_RATE;
+        buf[i] = (int16_t)(SINE_AMPLITUDE * sinf(angle));
+        sine_phase++;
+        if (sine_phase >= SINE_RATE) sine_phase = 0;
+    }
+}
+```
+
+**Purpose:** When you press "record" in Phase 3, you'll hear a 440Hz tone in the SD file. This proves the entire pipeline is wired: `start → generate → ring buffer → SD`. When PDM is connected, the generator is simply bypassed.
+
+---
+
+## 8.8 Display Form Factor Design (Phase 3c — deferred)
+
+After the firmware is fully functional, the physical package will be designed. Two concepts:
+
+### Concept A: Cube + Keyring (~Lipstick Size)
+- Small rectangular cube, ~45mm × 20mm × 20mm
+- Integrated keyring or clip
+- Buttons on top faces (start/stop)
+- Display faces outward for status
+- Internal 200-300mAh LiPo
+
+### Concept B: Flat Phone Clip (~Pocket AI Form Factor)
+- Flat rectangular device, ~65mm × 35mm × 8mm
+- Attaches to back of iPhone (clip or adhesive)
+- Microphone exposed through side cutout
+- Display on front face
+- Internal 300-500mAh LiPo
+
+**Phase 3c will:**
+- Sketch design options
+- 3D model in CAD
+- Design and print prototype case
+- Order appropriate battery connector for final form factor
+
+---
+
 ## 9. Thread Architecture
 
 ```
@@ -515,37 +656,45 @@ User / App
 
 ## 12. Implementation Order
 
-### Phase 3a — SD Card (prerequisite for audio storage)
-1. ✅ Verify SD card overlay (D6 CS pin)
-2. ✅ Implement `sd_manager.c` — init, mount, create session
-3. ✅ Build & verify SD card mounts at boot
-4. ✅ Test: create file on SD, write/read bytes
+### Phase 3a — SD Card + Configuration (prerequisite for everything)
+1. ✅ Update `prj_omigotchi.conf` — Add FATFS, disk access, increase heap to 8192
+2. ✅ Update `xiao_147_omigotchi.overlay` — Add SD card SPI on D6 (verify CS pin)
+3. ✅ Implement `sd_manager.c` — init, mount, create session
+4. ✅ Build & verify SD card mounts at boot
+5. ✅ Test: create file on SD, write/read bytes
 
-### Phase 3b — BLE GATT Service
-5. ✅ Implement `omi_protocol.c` — register 4 GATT characteristics
-6. ✅ Implement audio chunk notification with sequence numbers
-7. ✅ Implement command handler for START/STOP/PURGE/QUERY
-8. ✅ Test with nRF Connect app — verify characteristics discoverable
+### Phase 3b — BLE GATT + PDM Microphone (make device actually record)
+6. ✅ Update `omi_protocol.h` — Add status flags enum, new API signatures
+7. ✅ Implement `omi_protocol.c` — Real GATT service with 4 characteristics
+8. ✅ Implement audio chunk notification with sequence numbering
+9. ✅ Implement command handler for START/STOP/PURGE/QUERY
+10. ✅ Test BLE with nRF Connect app
+11. ✅ Implement PDM driver (NRFX_PDM) in `audio.c`
+12. ✅ Implement sine wave test tone (440Hz) as bridge before PDM
+13. ✅ Test: audio recorded to SD (playback test tone or PDM capture)
 
-### Phase 3c — Audio Engine + SD Integration
-9. ✅ Implement audio ring buffer (8 KB)
-10. ✅ Wire `audio_ring_flush()` → `sd_manager_write_chunk()`
-11. ✅ Test: write dummy frames to ring, flush to SD as chunk files
+### Phase 3c — Status Display + Form Factor (optional — defer form factor)
+14. ✅ Implement `display_status.c` — status bar + memory bar + battery bars
+15. ✅ Wire status flags from all subsystems to display
+16. ✅ Test: verify display shows correct icons/indicators
 
-### Phase 3d — Status Display
-12. ✅ Implement `display_status.c` — status bar + memory bar + battery bars
-13. ✅ Wire status flags from all subsystems to display
-14. ✅ Test: verify display shows correct icons/indicators
+### Phase 3d — Battery Monitor
+17. ✅ Implement `board_read_battery_mv()` using ADC
+18. ✅ Implement `board_is_charging()` using GPIO
+19. ✅ Wire battery readings to BLE BatteryLevel characteristic + display
 
-### Phase 3e — Battery Monitor
-15. ✅ Implement `board_read_battery_mv()` using ADC
-16. ✅ Implement `board_is_charging()` using GPIO
-17. ✅ Wire battery readings to BLE BatteryLevel characteristic + display
+### Phase 3e — Integration & Polish
+20. ✅ Simplify `main.c` — remove social_battery references, use new status flags
+21. ✅ Delete: `social_battery.c/h`, `logo.c`
+22. ✅ Verify full build compiles
+23. ✅ Flash test: full system test
+24. ✅ End-to-end: START_SESSION → PDM capture → SD write → BLE status → display → STOP
 
-### Phase 3f — Integration & Polish
-18. ✅ Full system test: start session → SD writes → BLE status → display
-19. ✅ End session → finalize metadata
-20. ✅ Edge cases: SD full, battery low, BLE disconnect during recording
+### Phase 3f — Form Factor Design (deferred to after firmware is working)
+25. ✅ Sketch design options (cube+keyring vs flat phone clip)
+26. ✅ 3D model in CAD
+27. ✅ Design and print prototype case
+28. ✅ Order appropriate battery connector for final form factor
 
 ---
 
@@ -574,6 +723,14 @@ User / App
 - [ ] Battery drops below 3.5V → low battery warning appears
 - [ ] SD near full → SD_FULL icon + STOP recording warning
 
+### 13.5 Audio Tests
+- [ ] Sine wave test tone recorded to SD → play back in Audacity/any audio editor
+- [ ] Verify 440Hz sine wave in chunk_00001.bin (FFT shows peak at 440Hz)
+- [ ] PDM driver captures mic → sine wave replaced by actual audio
+- [ ] PCM 16-bit samples look correct (not all zeros, not maxed out)
+- [ ] Ring buffer doesn't overflow (check chunk sizes are consistent)
+- [ ] Audio file plays at correct speed (no speed-up or slow-down)
+
 ### 13.4 End-to-End Tests
 - [ ] Phone app → START_SESSION → device records to SD → display shows REC
 - [ ] Disconnect phone → device keeps recording to SD
@@ -588,11 +745,13 @@ User / App
 | Risk | Likelihood | Impact | Mitigation |
 |------|-----------|--------|------------|
 | SD card doesn't mount on Seeed 1.47" board | Medium | High | Test SD init early; fall back to RAM-only buffer |
-| BLE ATT MTU limits audio throughput | Low | Low | 20 bytes/chunk is sufficient for audio data; app reassembles |
+| PDM driver won't initialize | Medium | High | Verify pdm0 overlay node; test with Zephyr PDM sample first |
 | ADC reading unstable at low voltage | Medium | Medium | Software debounce: average 3 readings |
 | FATFS file operations too slow for real-time | Low | Medium | Write in larger chunks (4KB) not per-frame |
 | RAM still tight with all features | Low | High | Chunked SPI buffer already solves the biggest drain |
 | nRF52840 Plus board target missing in NCS | Low | Critical | Using NCS main (3.5+) where it's available |
+| Ring buffer overflow during recording | Medium | High | Flush at 75% capacity; monitor chunk sizes |
+| PDM audio clipping / DC offset | Medium | Medium | Check gain settings; add DC offset removal if needed |
 
 ---
 

@@ -2,11 +2,11 @@
  * OmiGOTCHI — JD9853A display driver (XIAO 1.47" IPS)
  *
  * Direct SPI communication with the JD9853A controller.
- * No Zephyr display driver — we manage the framebuffer
- * ourselves and push RGB565 pixel data over SPI.
+ * We manage the framebuffer ourselves and push RGB565 pixel
+ * data over SPI using direct GPIO pin control.
  *
  * Display: 172x320 pixels, RGB565 mode (16-bit/pixel)
- * SPI:     D8=SCK, D10=MOSI, D2=CS, D3=DC (write-only)
+ * SPI:     D8=SCK, D10=MOSI, D2=CS, D3=DC
  * Framebuf: 5bpp palette, 1 byte per pixel (55040 bytes)
  */
 
@@ -28,30 +28,34 @@ static bool fb_dirty = true;
 /* Temporary buffer for SPI: 2 bytes per pixel = 110080 bytes */
 static uint8_t spi_fb[DISPLAY_FRAME_SIZE * 2];
 
+/* GPIO port device and SPI device */
+static const struct device *gpio_port;
+static const struct device *spi_port;
+
+/* GPIO pin numbers — Seeed XIAO 1.47" board mapping */
+#define PIN_CS   32  /* D2 = P1.00 */
+#define PIN_DC   33  /* D3 = P1.01 */
+
+/* SPI configuration */
+static const struct spi_config spi_cfg = {
+	.frequency = 40000000,
+	.operation = SPI_OP_MODE_CONTROLLER | SPI_MODE_CPOL | SPI_MODE_CPHA
+		   | SPI_WORD_SET(8),
+	.slave = 0,
+};
+
 /* ----------------------------------------------------------------
  * 5bpp palette helpers
- * Palette index 0-31 -> RGB565 color
- *   bits[4:3] = green high 2 bits
- *   bits[2:0] = blue high 3 bits
  * ---------------------------------------------------------------- */
-
-static uint8_t rgb565_to_5bpp(uint16_t color)
-{
-	uint8_t g = (color >> 5) & 0x3F;
-	uint8_t b = color & 0x1F;
-	return (uint8_t)((g >> 4) | ((b >> 2) << 2));
-}
 
 static uint16_t bpp5_to_rgb565(uint8_t idx)
 {
-	uint8_t g = idx >> 2;       /* green high bits [4:3] */
-	uint8_t b = (idx << 2) & 0x3C; /* blue high bits [4:2] */
+	uint8_t g = idx >> 2;
+	uint8_t b = (idx << 2) & 0x3C;
 
-	/* Replicate: 2-bit -> 5-bit, 3-bit -> 5-bit */
 	g = (g << 3) | (g >> 2);
 	b = (b << 2) | (b >> 3);
 
-	/* Red = index high 3 bits, replicate to 5 */
 	uint8_t r = (idx >> 3) & 0x07;
 	r = (r << 3) | (r >> 2);
 
@@ -67,89 +71,95 @@ static void fb_set_pixel(uint8_t *buf, int x, int y, uint8_t value)
 }
 
 /* ----------------------------------------------------------------
- * SPI + GPIO setup for JD9853A
- * CS on D2 (from SPI_1 cs-gpios), DC on D3
+ * GPIO helpers
  * ---------------------------------------------------------------- */
 
-/* SPI devicetree spec — master, CPOL=1, CPHA=1, 8-bit, 40 MHz */
-static const struct spi_dt_spec spi_dt = {
-	.bus = SPI_DT_SPEC_GET(SPI_1),
-	.config = {
-		.operation = SPI_OP_MODE_MASTER | SPI_MODE_CPOL | SPI_MODE_CPHA,
-		.word_size = 8,
-		.max_speed = 40000000,
-	},
-};
-
-/* GPIO descriptors — CS and DC from SPI_1 cs-gpios/dc-gpios */
-static const struct gpio_dt_spec cs_spec =
-	GPIO_DT_SPEC_GET(SPI_1, cs_gpios);
-static const struct gpio_dt_spec dc_spec =
-	GPIO_DT_SPEC_GET_OR(SPI_1, dc_gpios, {0});
-
-/* Backlight on D18 — use device name (matches touch driver pattern) */
-static const struct device *bl_dev;
-
-static int display_backlight_enable(void)
+static int gpio_cs_set(int val)
 {
-	bl_dev = device_get_binding("D18");
-	if (!bl_dev) {
-		printk("JD9853A: backlight (D18) not found (fixed-on)\n");
-		return 0;
+	return gpio_pin_set(gpio_port, PIN_CS, val);
+}
+
+static int gpio_dc_set(int val)
+{
+	return gpio_pin_set(gpio_port, PIN_DC, val);
+}
+
+static int gpio_init(void)
+{
+	gpio_port = device_get_binding("GPIO_1");
+	if (!gpio_port) {
+		printk("JD9853A: GPIO_1 not found\n");
+		return -ENODEV;
 	}
-	int ret = gpio_pin_configure(bl_dev, 0, GPIO_OUTPUT_HIGH);
-	if (ret)
-		printk("JD9853A: backlight configure failed (%d)\n", ret);
+
+	spi_port = device_get_binding("SPI_1");
+	if (!spi_port) {
+		printk("JD9853A: SPI_1 not found\n");
+		return -ENODEV;
+	}
+
+	int ret = gpio_pin_configure(gpio_port, PIN_CS, GPIO_OUTPUT_HIGH);
+	if (ret) {
+		printk("JD9853A: CS configure failed (%d)\n", ret);
+		return ret;
+	}
+
+	ret = gpio_pin_configure(gpio_port, PIN_DC, GPIO_OUTPUT_LOW);
+	if (ret) {
+		printk("JD9853A: DC configure failed (%d)\n", ret);
+		return ret;
+	}
+
+	return 0;
+}
+
+/* ----------------------------------------------------------------
+ * SPI write helpers for JD9853A (Zephyr 4.x API)
+ * ---------------------------------------------------------------- */
+
+static int jd9853a_send_cmd(const uint8_t *data, size_t len)
+{
+	struct spi_buf buf = { .buf = (void *)data, .len = len };
+	struct spi_buf_set buf_set = { .buffers = &buf, .count = 1 };
+
+	gpio_cs_set(0);
+	gpio_dc_set(0);
+	int ret = spi_transceive(spi_port, &spi_cfg, &buf_set, NULL);
+	gpio_cs_set(1);
+	return ret;
+}
+
+static int jd9853a_send_data(const uint8_t *data, size_t len)
+{
+	if (!data || len == 0)
+		return 0;
+
+	struct spi_buf buf = { .buf = (void *)data, .len = len };
+	struct spi_buf_set buf_set = { .buffers = &buf, .count = 1 };
+
+	gpio_cs_set(0);
+	gpio_dc_set(1);
+	int ret = spi_transceive(spi_port, &spi_cfg, &buf_set, NULL);
+	gpio_cs_set(1);
+	return ret;
+}
+
+static int jd9853a_cmd(uint8_t cmd)
+{
+	return jd9853a_send_cmd(&cmd, 1);
+}
+
+static int jd9853a_cmd_data(uint8_t cmd, const uint8_t *data, size_t len)
+{
+	int ret = jd9853a_send_cmd(&cmd, 1);
+	if (ret == 0 && data && len > 0) {
+		ret = jd9853a_send_data(data, len);
+	}
 	return ret;
 }
 
 /* ----------------------------------------------------------------
- * SPI write helpers for JD9853A
- * DC=0  => command byte
- * DC=1  => data byte(s)
- * ---------------------------------------------------------------- */
-
-static void jd9853a_cmd(uint8_t cmd)
-{
-	gpio_pin_set_dt(&cs_spec, 0);
-	gpio_pin_set_dt(&dc_spec, 0);
-	spi_transceive(spi_dt.bus, &spi_dt.config, &cmd, 1, NULL, 0);
-	gpio_pin_set_dt(&cs_spec, 1);
-}
-
-static void jd9853a_data(const uint8_t *data, size_t len)
-{
-	if (!data || len == 0)
-		return;
-	gpio_pin_set_dt(&cs_spec, 0);
-	gpio_pin_set_dt(&dc_spec, 1);
-	spi_transceive(spi_dt.bus, &spi_dt.config, data, len, NULL, 0);
-	gpio_pin_set_dt(&cs_spec, 1);
-}
-
-static void jd9853a_cmd_data(uint8_t cmd, const uint8_t *data, size_t len)
-{
-	gpio_pin_set_dt(&cs_spec, 0);
-	gpio_pin_set_dt(&dc_spec, 0);
-	spi_transceive(spi_dt.bus, &spi_dt.config, &cmd, 1, NULL, 0);
-	if (data && len > 0) {
-		gpio_pin_set_dt(&dc_spec, 1);
-		spi_transceive(spi_dt.bus, &spi_dt.config, data, len, NULL, 0);
-	}
-	gpio_pin_set_dt(&cs_spec, 1);
-}
-
-/* ----------------------------------------------------------------
  * JD9853A panel initialization sequence
- *
- * 1. SWRESET  (0x01) — software reset
- * 2. SLPOUT   (0x11) — exit sleep mode, wait 120ms
- * 3. COLMOD   (0x3A) — pixel format RGB565 (0x55)
- * 4. MADCTL   (0x36) — memory access control (portrait)
- * 5. CASET    (0x2A) — column address range (0–171)
- * 6. RASET    (0x2B) — row address range (0–319)
- * 7. MEMWR    (0x2C) — memory write mode (stays armed)
- * 8. DISPON   (0x29) — display on, wait 20ms
  * ---------------------------------------------------------------- */
 
 int jd9853a_panel_init(void)
@@ -167,15 +177,15 @@ int jd9853a_panel_init(void)
 	jd9853a_cmd_data(0x3A, &colmod_arg, 1);
 	k_sleep(K_MSEC(20));
 
-	/* 4. Memory access control: portrait, normal orientation */
+	/* 4. Memory access control */
 	uint8_t madctl_arg = 0x00;
 	jd9853a_cmd_data(0x36, &madctl_arg, 1);
 
-	/* 5. Column address set: 0 → 171 (172 pixels) */
+	/* 5. Column address set: 0 → 171 */
 	uint8_t caset[4] = { 0x00, 0x00, 0x00, 0xAB };
 	jd9853a_cmd_data(0x2A, caset, 4);
 
-	/* 6. Row address set: 0 → 319 (320 pixels) */
+	/* 6. Row address set: 0 → 319 */
 	uint8_t raset[4] = { 0x00, 0x00, 0x01, 0x3F };
 	jd9853a_cmd_data(0x2B, raset, 4);
 
@@ -190,11 +200,7 @@ int jd9853a_panel_init(void)
 }
 
 /* ----------------------------------------------------------------
- * Display flush — convert framebuffer to RGB565, push over SPI
- *
- * After jd9853a_panel_init(), the display is in MEMWR mode.
- * We convert each 5bpp pixel -> RGB565 and send the entire
- * framebuffer in a single SPI transaction.
+ * Display flush
  * ---------------------------------------------------------------- */
 
 int display_flush(void)
@@ -202,22 +208,24 @@ int display_flush(void)
 	if (!fb_dirty)
 		return 0;
 
-	/* Convert 5bpp framebuffer -> RGB565 byte stream */
+	/* Convert 5bpp -> RGB565 */
 	for (int i = 0; i < DISPLAY_FRAME_SIZE; i++) {
 		uint16_t rgb565 = bpp5_to_rgb565(fb[i]);
 		spi_fb[i * 2]     = (uint8_t)(rgb565 >> 8);
 		spi_fb[i * 2 + 1] = (uint8_t)(rgb565 & 0xFF);
 	}
 
-	/* Send to display (MEMWR is already armed) */
-	gpio_pin_set_dt(&cs_spec, 0);
-	gpio_pin_set_dt(&dc_spec, 1);
-	spi_transceive(spi_dt.bus, &spi_dt.config,
-		       spi_fb, sizeof(spi_fb), NULL, 0);
-	gpio_pin_set_dt(&cs_spec, 1);
+	/* Send to display */
+	struct spi_buf buf = { .buf = spi_fb, .len = sizeof(spi_fb) };
+	struct spi_buf_set buf_set = { .buffers = &buf, .count = 1 };
+
+	gpio_cs_set(0);
+	gpio_dc_set(1);
+	int ret = spi_transceive(spi_port, &spi_cfg, &buf_set, NULL);
+	gpio_cs_set(1);
 
 	fb_dirty = false;
-	return 0;
+	return ret;
 }
 
 /* ----------------------------------------------------------------
@@ -228,52 +236,18 @@ int display_init(void)
 {
 	int ret;
 
-	/* Initialize SPI controller */
-	ret = spi_setup(spi_dt.bus);
-	if (ret) {
-		printk("JD9853A: SPI setup failed (%d)\n", ret);
-		return ret;
-	}
-
-	/* Initialize CS GPIO */
-	if (!gpio_is_ready_dt(&cs_spec)) {
-		printk("JD9853A: CS (D2) not ready\n");
-		return -ENODEV;
-	}
-	ret = gpio_pin_configure_dt(&cs_spec, GPIO_OUTPUT_HIGH);
-	if (ret) {
-		printk("JD9853A: CS configure failed (%d)\n", ret);
-		return ret;
-	}
-
-	/* Initialize DC GPIO */
-	if (!gpio_is_ready_dt(&dc_spec)) {
-		printk("JD9853A: DC (D3) not ready\n");
-		return -ENODEV;
-	}
-	ret = gpio_pin_configure_dt(&dc_spec, GPIO_OUTPUT_LOW);
-	if (ret) {
-		printk("JD9853A: DC configure failed (%d)\n", ret);
-		return ret;
-	}
-
-	/* Backlight — enable (D18) */
-	ret = display_backlight_enable();
+	ret = gpio_init();
 	if (ret)
-		printk("JD9853A: backlight init failed (%d)\n", ret);
+		return ret;
 
-	/* Initialize touch controller */
 	ret = touch_init();
 	if (ret)
-		printk("JD9853A: touch init failed (%d), continuing without touch\n",
-		       ret);
+		printk("JD9853A: touch init failed (%d), continuing\n", ret);
 
-	/* Initialize the JD9853A panel */
 	ret = jd9853a_panel_init();
 	if (ret)
 		return ret;
 
-	/* Clear framebuffer */
 	memset(fb, 0, sizeof(fb));
 
 	printk("JD9853A: display ready (%dx%d, 5bpp)\n",
@@ -298,14 +272,11 @@ uint8_t *display_get_framebuffer(void)
 
 int display_draw_logo(int dot_state)
 {
-	/* Clear framebuffer */
 	memset(fb, 0, DISPLAY_FRAME_SIZE);
 
-	/* Dot positions around center (86, 160) */
 	static const int dot_x[] = {65, 78, 94, 107};
 	static const int dot_y[] = {110, 110, 210, 210};
 
-	/* Palette indices: off=0, mid=0x10, bright=0x1F */
 	uint8_t dot_colors[3] = {0x00, 0x10, 0x1F};
 
 	for (int i = 0; i < 4; i++) {

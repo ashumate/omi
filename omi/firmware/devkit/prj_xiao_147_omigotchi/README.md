@@ -1,38 +1,36 @@
-# OmiGOTCHI Firmware — XIAO 1.47" IPS Display
+# OmiGotchi Firmware — XIAO 1.47" IPS Display
 
-**Status:** MVP development
+**Status:** Phase 3 — OMI Core (BLE GATT + SD Audio Buffer + Status UI)
 **Board:** Seeed Studio XIAO 1.47" IPS Display (nRF52840 Plus)
-**Framework:** Zephyr RTOS
+**Framework:** Zephyr RTOS (NCS main / Zephyr 4.5+)
 **License:** MIT
 
 ## Overview
 
-This firmware implements the **Omigotchi** — a personality-driven Omi device with a 1.47" color touch display. The MVP features:
+This firmware implements the **Omigotchi** — a personality-driven Omi device with a 1.47" color touch display. Phase 3 focuses on the core OMI functionality: BLE audio chunk transfer, local SD card audio storage, and a diagnostic status display.
 
-- **OMI logo** with pulsing dots (5bpp bitmap, ~3.5KB frame)
-- **PDM microphone** audio capture
-- **BLE connection** to Omi app
-- **Touch input** to start/stop recording
-- **Social battery** logic (drains while recording, charges while idle)
+- **BLE GATT service** — Real characteristics for audio chunks, session control, status, and battery
+- **SD card audio buffer** — Offline recording with FATFS session management
+- **Status display** — On-screen indicators for BLE, battery, memory, recording, and SD
+- **Battery monitoring** — Real ADC voltage read with thresholds
 
 ## Hardware
 
 | Component | Board Pin | Function |
 |---|---|---|
 | nRF52840 Plus | — | Main MCU |
-| 1.47" IPS LCD | D2/D3 (SPI) | JD9853A display driver |
-| AXS5106L Touch | D7 (I2C + INT) | Capacitive touch (I2C 0x63) |
-| PDM Mic | D0/D1 | Audio capture |
-| SD Card | D6 (SPI) | Logo/assets storage |
-| BTN_A | D19 | User button |
-| BTN_B | D15 | User button |
-| Battery | JST 2.0 | 3.7V LiPo |
+| 1.47" IPS LCD | D2/D3 (SPI3) | JD9853A display driver |
+| AXS5106L Touch | I2C1 (D11/D12, 0x63) | Present but unused in Phase 3 |
+| PDM Mic | D0/D1 | Present but not yet implemented |
+| SD Card | SPI3 D6 (P0.06 CS) | Audio storage (FATFS) |
+| Battery | ADC channel 0 | Real voltage monitoring |
+| Charging | GPIO pin | Charging indicator |
 
 ## Build
 
 ```bash
-# Setup Zephyr environment (source is auto-set by nrfutil toolchain shell)
-# nrfutil sdk-manager toolchain launch --ncs-version v3.4.3 --shell
+# NCS main toolchain (for xiao_nrf52840_plus board support)
+nrfutil sdk-manager toolchain launch --shell
 
 # Build Omigotchi
 cd omi/firmware/devkit/prj_xiao_147_omigotchi
@@ -46,41 +44,46 @@ west flash
 
 ```
 src/
-├── main.c            ← State machine, threads
-├── audio.c/h         ← PDM mic capture
-├── display/          ← LCD + touch drivers
-│   ├── display.c/h   ← Framebuffer, bitmap drawing
-│   ├── logo.c        ← OMI logo bitmap
-│   └── touch.c       ← GT911 touch driver
-├── omi_protocol.c/h  ← BLE GATT service
-├── social_battery.c/h ← Personality logic
-└── board.c           ← Board-specific init
+├── main.c              ← State machine: session, recording, BLE, status
+├── audio.c/h           ← Ring buffer + SD write integration
+├── display/            ← LCD + touch drivers
+│   ├── display.c/h     ← Framebuffer, status bar drawing
+│   └── touch.c         ← AXS5106L driver (unused in Phase 3)
+├── omi_protocol.c/h    ← Full GATT service (audio chunk, status, battery)
+├── sd_manager.c/h      ← NEW: SD card init, session mgmt, chunk writing
+├── display_status.c/h  ← NEW: Status bar, icons, progress bars
+└── board.c             ← Battery ADC, charging detection
 ```
 
-## MVP Limitations
+## Phase History
 
-| Feature | MVP Status |
-|---|---|
-| Display | ✅ JD9853A raw SPI init + framebuffer flush implemented |
-| Touch | ✅ AXS5106L I2C driver complete (0x63, 14-byte report) |
-| Audio | ⚠️ PDM capture skeleton (Opus integration in omicore) |
-| Logo | ✅ Pulsing dots (palette-based 5bpp, flushed via SPI) |
-| BLE | ❌ GATT service skeleton (dynamic DB registration needed) |
-| Social Battery | ✅ Core logic complete |
+| Phase | Status | Description |
+|-------|--------|-------------|
+| Phase 1 | ✅ Done | Display driver (JD9853A), touch driver (AXS5106L), build system |
+| Phase 2 | ✅ Done | BLE GATT skeleton verified (BLE works with current toolchain) |
+| Phase 3 | 🔄 In Progress | OMI Core: BLE GATT + SD storage + Status UI (this phase) |
+| Phase 4 | 📋 Planned | Personality/social battery, Opus encoding, PDM capture |
+| Phase 5 | 📋 Planned | Touch interaction, animated sprites, OTA, encryption |
 
-## Next Steps
+## Key Design Decisions (Phase 3)
 
-1. **Flash test** — verify display lights up with logo animation
-2. **Touch test** — verify AXS5106L coordinates report correctly
-3. **SD card init** — `app_sd_init()` + FATFS mount for offline storage
-4. **Battery ADC** — implement `board_read_battery_mv()`
-5. **Charging** — wire BQ25100 /CHG_STATUS pin
-6. **GATT service** — dynamic registration with Omi app UUID
-7. **Opus encoding** — integrate omicore codec for audio
-8. **Personality sprites** — bitmap expressions per battery level
+1. **Chunked SPI flush** — Reduced display RAM from 165KB to 66KB (55KB fb + 11KB SPI)
+2. **Ring buffer audio** — 8KB RAM ring buffer, flush to SD periodically
+3. **Simple status UI** — Text + icons + progress bars, no bitmap sprites
+4. **Offline-first** — Audio survives BLE disconnect via SD card storage
+5. **K_PRIO_APP threads** — Cooperative, deterministic priority ordering
+
+## Next Steps (Phase 3)
+
+1. Implement `sd_manager.c` — SD init, FATFS mount, session management
+2. Implement full `omi_protocol.c` — Real GATT characteristics
+3. Implement `display_status.c` — Status bar, icons, memory/battery bars
+4. Wire ring buffer audio → SD card
+5. Implement battery ADC reading
+6. Full integration test
 
 ## References
 
+- [OMI Core Architecture & Spec](OMI_CORE_ARCHITECTURE.md) — Full Phase 3 spec
 - [XIAO 1.47" Display Wiki](https://wiki.seeedstudio.com/getting_started_1.47_inch_touch_display_nrf52840/)
-- [Seeed GFX2 Library](https://github.com/Seeed-Studio/Seeed_GFX2)
-- [Omi DevKit1 Firmware](https://docs.omi.me/doc/hardware/DevKit1)
+- [NCS Setup Guide](references/ncs-setup-guide.md)

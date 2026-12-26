@@ -4,24 +4,23 @@ find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 project(omigotchi)
 
 # Display module (JD9853A panel driver)
+target_include_directories(app PRIVATE src)
 target_include_directories(app PRIVATE src/display)
 zephyr_library_sources(src/display/display.c)
-zephyr_library_sources(src/display/logo.c)
-
-# Touch module
+zephyr_library_sources(src/display_status.c)
 zephyr_library_sources(src/display/touch.c)
 
 # Main application
 zephyr_library_sources(src/main.c)
 
-# Audio
+# Audio (ring buffer + SD integration)
 zephyr_library_sources(src/audio.c)
 
-# Omi protocol
+# Omi protocol (GATT service)
 zephyr_library_sources(src/omi_protocol.c)
 
-# Social battery logic
-zephyr_library_sources(src/social_battery.c)
+# SD card manager
+zephyr_library_sources(src/sd_manager.c)
 
 # Board-specific initialization
 zephyr_library_sources(src/board.c)
