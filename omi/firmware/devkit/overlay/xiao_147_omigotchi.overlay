@@ -1,18 +1,111 @@
 /*
- * Overlay for OmiGOTCHI — XIAO nRF52840 Plus + 1.47" Display
+ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
+ * SPDX-License-Identifier: Apache-2.0
  *
- * Adds I2C1 touch controller.
- * SPI display uses SPI3 (xiao_spi) which is already enabled by the board.
+ * XIAO 1.47" IPS Display (nRF52840 Plus) carrier board.
+ *
+ * Adapted from upstream Zephyr boards/shields/seeed_xiao_display_gadgets,
+ * which is newer than the Zephyr tree in our NCS checkout. The IMU, microSD,
+ * PDM microphone and USR2 button are left out until the MVP needs them.
+ *
+ *   D2  P0.28 LCD_CS     D8  P1.13 SCK      D17 P1.03 LCD + touch reset
+ *   D3  P0.29 LCD_DC     D10 P1.15 MOSI     D18 P1.05 backlight
+ *   D4  P0.04 SDA        D6  P1.11 SD_CS    D19 P1.07 USR1 button
+ *   D5  P0.05 SCL        D7  P1.12 TOUCH_INT
  */
 
-/* ---- I2C1: AXS5106L capacitive touch controller ---- */
-&i2c1 {
-	status = "okay";
+#include <freq.h>
+#include <zephyr/dt-bindings/display/panel.h>
+#include <zephyr/dt-bindings/i2c/i2c.h>
+#include <zephyr/dt-bindings/input/input-event-codes.h>
 
+/ {
+	chosen {
+		zephyr,display = &lcd;
+		zephyr,touch = &touch;
+	};
+
+	/* The backlight stays off until D18 is driven high */
+	backlight: backlight {
+		compatible = "regulator-fixed";
+		regulator-name = "backlight";
+		enable-gpios = <&xiao_plus_d 18 GPIO_ACTIVE_HIGH>;
+		regulator-boot-on;
+	};
+
+	buttons {
+		compatible = "gpio-keys";
+
+		usr1: button-usr1 {
+			gpios = <&xiao_plus_d 19 (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
+			label = "USR1";
+			zephyr,code = <INPUT_KEY_0>;
+		};
+	};
+
+	mipi-dbi {
+		compatible = "zephyr,mipi-dbi-spi";
+		spi-dev = <&xiao_spi>;
+		dc-gpios = <&xiao_d 3 GPIO_ACTIVE_HIGH>;
+		/* Shared with the touch controller; there is no pull-up */
+		reset-gpios = <&xiao_plus_d 17 GPIO_ACTIVE_LOW>;
+		write-only;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		/* The JD9853A is driven through its ST7789V compatible commands */
+		lcd: st7789v@0 {
+			compatible = "sitronix,st7789v";
+			reg = <0>;
+			/* Conservative for bring-up; upstream runs this panel at 40 MHz */
+			mipi-max-frequency = <DT_FREQ_M(8)>;
+			mipi-mode = "MIPI_DBI_MODE_SPI_4WIRE";
+			width = <172>;
+			height = <320>;
+			x-offset = <34>;
+			y-offset = <0>;
+			mdac = <0x48>;
+			inversion-off;
+			pixel-format = <PANEL_PIXEL_FORMAT_RGB_565X>;
+			porch-param = [0c 0c 00 33 33];
+			gctrl = <0x35>;
+			vcom = <0x28>;
+			lcm = <0x0c>;
+			vrhs = <0x10>;
+			vdvs = <0x20>;
+			pwctrl1-param = [a4 a1];
+			pvgam-param = [d0 00 02 07 0a 28 32 44 42 06 0e 12 14 17];
+			nvgam-param = [d0 00 02 07 0a 28 31 54 47 0e 1c 17 1b 1e];
+			ram-param = [00 f0];
+		};
+	};
+};
+
+/* D6 and D7 are SD_CS and TOUCH_INT here, not UART pins */
+&xiao_serial {
+	status = "disabled";
+};
+
+&xiao_i2c {
+	clock-frequency = <I2C_BITRATE_FAST>;
+
+	/* No reset-gpios: the display driver resets both chips */
 	touch: axs5106l@63 {
 		compatible = "chipsourcetek,axs5106l";
 		reg = <0x63>;
-		label = "TOUCH";
-		status = "okay";
+		irq-gpios = <&xiao_d 7 (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
+		screen-width = <172>;
+		screen-height = <320>;
+		inverted-x;
 	};
+};
+
+&xiao_spi {
+	/* The second entry keeps the microSD card deselected on the shared bus */
+	cs-gpios = <&xiao_d 2 GPIO_ACTIVE_LOW>, <&xiao_d 6 GPIO_ACTIVE_LOW>;
+};
+
+/* Wait for free USB buffers instead of dropping output after 64 characters */
+&board_cdc_acm_uart {
+	hw-flow-control;
 };

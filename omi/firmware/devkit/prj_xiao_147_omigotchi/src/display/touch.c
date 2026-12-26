@@ -1,79 +1,48 @@
 /*
- * OmiGOTCHI — AXS5106L capacitive touch driver (I2C 0x63)
- *
- * Reads 14-byte reports from register 0x01.
- * Two touch points, 12-bit X/Y coordinates (big-endian).
- * Uses I2C1 from the board devicetree (xiao_nrf52840_plus).
+ * OmiGOTCHI: touch events from the Zephyr AXS5106L input driver
  */
 
 #include "display.h"
 
-#include <zephyr/device.h>
-#include <zephyr/drivers/i2c.h>
-#include <zephyr/kernel.h>
+#include <zephyr/input/input.h>
 
-/* AXS5106L registers */
-#define AXS5106L_REG_TOUCH_DATA  0x01
-#define AXS5106L_I2C_ADDR        0x63
-#define AXS5106L_REPORT_LEN      14
+static const struct device *const touch_dev = DEVICE_DT_GET(DT_CHOSEN(zephyr_touch));
 
-/* I2C spec — I2C1 on the XIAO nRF52840 Plus board */
-static const struct i2c_dt_spec i2c_touch = {
-	.bus = DEVICE_DT_GET(DT_NODELABEL(i2c1)),
-	.addr = AXS5106L_I2C_ADDR,
-};
+K_MSGQ_DEFINE(tap_queue, sizeof(touch_event_t), 4, 4);
 
-/* Parse 12-bit coordinate from AXS5106L format:
- * [X_high nibble | Y_high nibble] [X_lo] [Y_lo]
- */
-static inline uint16_t parse_coord(const uint8_t *p)
+static void touch_input_cb(struct input_event *evt, void *user_data)
 {
-	return (uint16_t)((p[0] >> 4) | ((uint16_t)p[1] << 4));
+	static touch_event_t pos;
+	static bool pressed;
+
+	ARG_UNUSED(user_data);
+
+	switch (evt->code) {
+	case INPUT_ABS_X:
+		pos.x = evt->value;
+		break;
+	case INPUT_ABS_Y:
+		pos.y = evt->value;
+		break;
+	case INPUT_BTN_TOUCH:
+		/* The driver repeats this while the finger is down */
+		if (evt->value && !pressed) {
+			(void)k_msgq_put(&tap_queue, &pos, K_NO_WAIT);
+		}
+		pressed = evt->value;
+		break;
+	default:
+		break;
+	}
+}
+INPUT_CALLBACK_DEFINE(DEVICE_DT_GET(DT_CHOSEN(zephyr_touch)), touch_input_cb, NULL);
+
+bool touch_is_ready(void)
+{
+	return device_is_ready(touch_dev);
 }
 
-int touch_init(void)
+bool touch_get_tap(touch_event_t *event)
 {
-	if (!i2c_is_ready_dt(&i2c_touch)) {
-		printk("AXS5106L: I2C not ready\n");
-		return -ENODEV;
-	}
-
-	printk("AXS5106L touch driver ready (I2C 0x%02x)\n",
-	       AXS5106L_I2C_ADDR);
-	return 0;
-}
-
-int touch_poll(touch_event_t *event)
-{
-	if (!event)
-		return -EINVAL;
-
-	uint8_t report[AXS5106L_REPORT_LEN];
-	uint8_t reg = AXS5106L_REG_TOUCH_DATA;
-
-	int ret = i2c_write_dt(&i2c_touch, &reg, 1);
-	if (ret < 0) {
-		event->touched = false;
-		return ret;
-	}
-
-	ret = i2c_read_dt(&i2c_touch, report, sizeof(report));
-	if (ret < 0) {
-		event->touched = false;
-		return ret;
-	}
-
-	uint8_t count = report[1] & 0x0F;
-	if (count == 0) {
-		event->touched = false;
-		return 0;
-	}
-
-	event->touched = true;
-
-	uint8_t *p = &report[2];
-	event->x = (int16_t)parse_coord(p);
-	event->y = (int16_t)parse_coord(&p[2]);
-
-	return 0;
+	return k_msgq_get(&tap_queue, event, K_NO_WAIT) == 0;
 }

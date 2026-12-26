@@ -31,16 +31,38 @@ This firmware implements the **Omigotchi** — a personality-driven Omi device w
 ## Build
 
 ```bash
-# Setup Zephyr environment (source is auto-set by nrfutil toolchain shell)
-# nrfutil sdk-manager toolchain launch --ncs-version v3.4.3 --shell
+export ZEPHYR_BASE=/root/ncs/zephyr
+export PATH=/opt/zephyr-sdk-1.0.1/bin:$PATH
+cd omi/firmware/devkit
 
-# Build Omigotchi
-cd omi/firmware/devkit/prj_xiao_147_omigotchi
-west build -b xiao_nrf52840_plus --shield seeed_xiao_display_1_47 -DCONF_FILE=prj_omigotchi.conf
+# Boot test: LEDs and USB console only
+cmake -S prj_xiao_147_omigotchi/boot_test -B build/boot_test -GNinja \
+  -DCMAKE_PREFIX_PATH=$ZEPHYR_BASE/share/zephyr-package -DBOARD=xiao_nrf52840_plus
+ninja -C build/boot_test
 
-# Flash
-west flash
+# OmiGOTCHI
+cmake -B build/build_xiao_147_omigotchi -GNinja \
+  -DCMAKE_PREFIX_PATH=$ZEPHYR_BASE/share/zephyr-package -DBOARD=xiao_nrf52840_plus \
+  -DCONF_FILE=prj_xiao_147_omigotchi/prj_omigotchi.conf \
+  -DDTC_OVERLAY_FILE=overlay/xiao_147_omigotchi.overlay
+ninja -C build/build_xiao_147_omigotchi
 ```
+
+Double-tap reset and copy `zephyr/zephyr.uf2` to the USB drive.
+
+## Debugging
+
+The console is a USB serial port provided by the firmware itself, so its name
+differs from the bootloader's. A status line is printed every 5 seconds.
+
+| XIAO LED | Meaning |
+|---|---|
+| Red, green, blue in turn | Boot test runs |
+| Blue, 1 Hz | OmiGOTCHI main loop runs |
+| Red, fast for 5 s | Fatal error, then restart; the console prints `PREVIOUS CRASH` |
+
+Do not enable `CONFIG_LOG_MODE_IMMEDIATE`: it overflows the 512 byte stack of
+the USB driver thread as soon as the bus is suspended.
 
 ## Architecture
 
@@ -51,9 +73,10 @@ src/
 ├── display/          ← LCD + touch drivers
 │   ├── display.c/h   ← Framebuffer, bitmap drawing
 │   ├── logo.c        ← OMI logo bitmap
-│   └── touch.c       ← GT911 touch driver
+│   └── touch.c       ← tap events from the AXS5106L input driver
 ├── omi_protocol.c/h  ← BLE GATT service
 ├── social_battery.c/h ← Personality logic
+├── fault.c/h         ← Crash indicator and report
 └── board.c           ← Board-specific init
 ```
 
@@ -61,10 +84,10 @@ src/
 
 | Feature | MVP Status |
 |---|---|
-| Display | ✅ JD9853A raw SPI init + framebuffer flush implemented |
-| Touch | ✅ AXS5106L I2C driver complete (0x63, 14-byte report) |
+| Display | Zephyr ST7789V driver (JD9853A compatible); works on hardware |
+| Touch | Zephyr AXS5106L driver; works on hardware |
 | Audio | ⚠️ PDM capture skeleton (Opus integration in omicore) |
-| Logo | ✅ Pulsing dots (palette-based 5bpp, flushed via SPI) |
+| Logo | Three animated placeholder dots |
 | BLE | ❌ GATT service skeleton (dynamic DB registration needed) |
 | Social Battery | ✅ Core logic complete |
 
