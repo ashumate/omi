@@ -3,7 +3,7 @@
 **Device:** XIAO nRF52840 Plus + 1.47" IPS Display
 **Board SKU:** Seeed XIAO 1.47" IPS Touch Display
 **Build:** `west build -b xiao_nrf52840_plus --shield seeed_xiao_display_1_47 -DCONF_FILE=prj_omigotchi.conf`
-**Tools Needed:** USB-C cable, microSD card (8-32GB), phone with nRF Connect app, SD card reader, Audacity (free audio editor)
+**Tools Needed:** USB-C cable, microSD card (8-32GB), phone with Omi app (dev build), SD card reader, Audacity (free audio editor)
 
 ---
 
@@ -12,10 +12,49 @@
 Before testing, verify:
 - [ ] microSD card formatted to FAT32 (not exFAT)
 - [ ] Board connected to devbox via USB-C (power + debug)
-- [ ] nRF Connect app installed on phone (iOS or Android)
+- [ ] Omi app dev build on phone (run `dev` flavor)
 - [ ] Audacity installed on laptop (for audio playback)
 - [ ] SD card reader available (to extract chunk files from SD)
 - [ ] NCS main toolchain active (`nrfutil sdk-manager toolchain launch --shell`)
+
+---
+
+## Omi App Integration — Required Changes
+
+Before Phase 3 testing, the Omi app must recognize our device. Here's what needs to change:
+
+### App Changes Required (in `app/`)
+
+**1. New Device Type** — `app/lib/backend/schema/bt_device/bt_device.dart`:
+```dart
+enum DeviceType { omi, openglass, appleWatch, plaud, bee, fieldy, friendPendant, limitless, raybanMeta, omigotchi }
+```
+
+**2. New Service UUIDs** — `app/lib/services/devices/models.dart`:
+```dart
+const String omiGotchiServiceUuid = '19b20000-e8f2-537e-4f6c-d104768a1214';
+const String omiGotchiAudioChunkUuid = '19b20001-e8f2-537e-4f6c-d104768a1214';
+const String omiGotchiCommandUuid = '19b20002-e8f2-537e-4f6c-d104768a1214';
+const String omiGotchiStatusUuid = '19b20003-e8f2-537e-4f6c-d104768a1214';
+const String omiGotchiBatteryUuid = '19b20004-e8f2-537e-4f6c-d104768a1214';
+```
+
+**3. Accessory Catalog Entry** — `app/lib/services/devices/accessory_setup.dart`:
+```dart
+AccessoryCatalogEntry(deviceType: DeviceType.omigotchi, name: 'OmiGotchi', serviceUuid: omiGotchiServiceUuid),
+```
+
+**4. iOS Info.plist** — add `19B20000-E8F2-537E-4F6C-D104768A1214` to the NSBluetoothAlwaysUsageDescription service array in both `Info.plist` and `Info-Dev.plist`
+
+**5. iOS OmiAccessorySetupPlugin.swift** — register the UUID in `OmiAccessoryCatalog`
+
+**6. Omi Connection** — `app/lib/services/devices/connectors/device_connection.dart` — handle `DeviceType.omigotchi` (may reuse `OmiDeviceConnection` if protocol is compatible, or create `OmiGotchiDeviceConnection`)
+
+### Quick Test: DevKit Connection Option
+
+If a full `DeviceType.omigotchi` connector is too much work for Phase 3, an alternative is to have the firmware advertise `19B10000` (the existing CV1 Omi service) with a different device name like "Omigotchi" so the app recognizes it as `DeviceType.omi`. This is a **short-term bridge** — the app will connect but may try to send CV1-specific commands. A proper `19B20000` service with a `omigotchi` type should follow.
+
+**Recommendation:** Use the short-term bridge (`19B10000` service, name "Omigotchi") for Phase 3 testing, then migrate to `19B20000` + `DeviceType.omigotchi` before shipping.
 
 ---
 
@@ -75,12 +114,12 @@ SD: /OMIGOTCHI/ accessible
 
 ## Phase 3b Tests — BLE GATT + PDM + Sine Wave
 
-### Test 3b.1 — BLE Advertisement
+### Test 3b.1 — BLE Advertisement (via Omi App)
 **When:** After `omi_protocol.c` GATT service is implemented
-**Method:** Open nRF Connect on phone, scan for devices
+**Method:** Open Omi app → "Add Device" → scan
 **Expected:**
 - Device appears as **"Omigotchi"** (or configured device name)
-- Tapping connects → services listed
+- Tapping connects → service discovered
 - Service `19B20000-E8F2-537E-4F6C-D104768A1214` visible
 - 4 characteristics visible with correct UUIDs
 
@@ -88,32 +127,27 @@ SD: /OMIGOTCHI/ accessible
 1. Check `CONFIG_BT_DEVICE_NAME` in config
 2. Verify `bt_le_adv_start()` returns 0
 3. Check `CONFIG_BT_GATT_DYNAMIC_DB=y` in config
+4. If using short-term bridge: device appears as "Omi Pendant" (because it uses `19B10000`)
 
-### Test 3b.2 — DeviceStatus Notify
+### Test 3b.2 — DeviceStatus Notify (via App or LightBlue)
 **When:** After GATT service registers DeviceStatus characteristic
-**Method:** In nRF Connect:
-1. Subscribe to notifications on DeviceStatus (19B20003)
-2. Start recording (via START_SESSION command)
-3. Watch for status byte updates
-
-**Expected:** Status byte changes when recording starts/stop
+**Method:** Subscribe to notifications on DeviceStatus (19B20003)
+**Via Omi App:** App shows recording state indicator
+**Via LightBlue (secondary):** Watch for status byte updates
+**Expected:** Status byte changes when recording starts/stops
 - Idle: `0x08` (SD_OK = bit 3)
 - Recording: `0x09` (SD_OK + REC = bits 0, 3)
 
-### Test 3b.3 — BatteryLevel Notify
+### Test 3b.3 — BatteryLevel Notify (via App or LightBlue)
 **When:** After battery ADC reading is implemented
-**Method:** In nRF Connect:
-1. Subscribe to BatteryLevel (19B20004)
-2. Watch for updates every ~10 seconds
+**Method:** Subscribe to BatteryLevel (19B20004)
+**Via Omi App:** App shows battery percentage/voltage
+**Via LightBlue:** Watch for 2-byte LE value updates every ~10 seconds
+**Expected:** mV updates (e.g., `0xB0 0x0E` = 3760mV)
 
-**Expected:** 2-byte LE value updates (e.g., `0xB0 0x0E` = 3760mV)
-
-### Test 3b.4 — START_SESSION Command
+### Test 3b.4 — START_SESSION Command (via Omi App)
 **When:** After AudioMetadata write handler is implemented
-**Method:** In nRF Connect:
-1. Write to AudioMetadata (19B20002)
-2. Payload: `0x01 0x00 0x3C` (START_SESSION, 60 minutes)
-
+**Method:** In Omi app → "Start Recording" (or send via characteristic write)
 **Expected:**
 - Serial output: `"Session started, ID=1, duration=60min"`
 - New session folder created on SD
@@ -124,9 +158,9 @@ SD: /OMIGOTCHI/ accessible
 **When:** After audio engine with sine wave is implemented
 **Method:**
 1. Flash firmware
-2. Connect phone, send START_SESSION (60min)
+2. Connect phone via Omi app, start recording
 3. Wait 15 seconds
-4. Send STOP_SESSION
+4. Stop recording
 5. Power off, remove SD card
 6. Insert into laptop, find `SESSION_0001/chunk_00001.bin`
 7. Open chunk file in Audacity
@@ -150,9 +184,9 @@ SD: /OMIGOTCHI/ accessible
 ### Test 3b.6 — PDM Microphone
 **When:** After PDM driver is implemented
 **Method:**
-1. Send START_SESSION
+1. Start recording via Omi app
 2. Speak/tap near the microphone for 10 seconds
-3. Send STOP_SESSION
+3. Stop recording
 4. Extract and play chunk file in Audacity
 
 **Expected Result:**
@@ -188,7 +222,7 @@ SD: /OMIGOTCHI/ accessible
 
 ### Test 3c.2 — Recording State
 **When:** After recording starts
-**Method:** Send START_SESSION, watch display
+**Method:** Start recording via Omi app, watch display
 **Expected:**
 - Recording dot appears (pulsing red/orange)
 - Session ID updates (e.g., "Session: 0001")
@@ -196,8 +230,8 @@ SD: /OMIGOTCHI/ accessible
 - Chunk count increases
 
 ### Test 3c.3 — BLE Connection
-**When:** After phone connects via BLE
-**Method:** Connect nRF Connect app
+**When:** After phone connects via Omi app
+**Method:** Connect Omi app, watch display
 **Expected:**
 - BLE icon becomes bright (not dim)
 - Status line shows "BLE: Connected"
@@ -216,7 +250,7 @@ SD: /OMIGOTCHI/ accessible
 
 ### Test 3d.1 — ADC Voltage Reading
 **When:** After `board_read_battery_mv()` is implemented
-**Method:** Check serial output or BLE BatteryLevel
+**Method:** Check serial output or Omi app battery display
 **Expected:**
 - Voltage reads between 3.0V and 4.2V (typical LiPo range)
 - Reading is stable (not jumping wildly)
@@ -239,31 +273,31 @@ SD: /OMIGOTCHI/ accessible
 
 ## Phase 3e Tests — Integration & End-to-End
 
-### Test 3e.1 — Full Recording Session
+### Test 3e.1 — Full Recording Session via Omi App
 **Method:**
 1. Power on device, verify boot display
-2. Connect phone via nRF Connect
-3. Send START_SESSION (60 min)
+2. Connect phone via Omi app
+3. App → "Start Recording"
 4. Wait 30 seconds
 5. Disconnect phone
 6. Wait 30 seconds (recording continues offline)
 7. Reconnect phone
-8. Send STOP_SESSION
+8. App → "Stop Recording"
 9. Wait for finalization
 10. Power off
 
 **Expected at each step:**
-| Step | Display | Serial | BLE | SD Card |
+| Step | Display | Serial | App | SD Card |
 |------|---------|--------|-----|---------|
-| 1. Boot | OMI GOTCHI title, battery bars | `"OmiGOTCHI v1.0.0"`, `"All threads started"` | Not seen | `/OMIGOTCHI/` exists |
+| 1. Boot | OMI GOTCHI title, battery bars | `"OmiGOTCHI v1.0.0"`, `"All threads started"` | Not connected | `/OMIGOTCHI/` exists |
 | 2. Connect | BLE icon brightens | `"BLE connected"` | Connected | / |
-| 3. Start session | REC dot, session ID, duration | `"Session started"` | Status=0x09 | New folder |
-| 4. Wait 30s | Duration: 00:00:30, chunks: 30 | Periodic battery updates | Status=0x09 | 30 chunk files |
+| 3. Start session | REC dot, session ID, duration | `"Session started"` | Recording: ON | New folder |
+| 4. Wait 30s | Duration: 00:00:30, chunks: 30 | Periodic battery updates | Recording: ON | 30 chunk files |
 | 5. Disconnect | BLE icon goes dim | `"BLE disconnected"` | Disconnected | / |
-| 6. Wait 30s | Duration: 00:01:00, chunks: 60 | Periodic battery updates | Not connected | 60 chunk files |
+| 6. Wait 30s | Duration: 00:01:00, chunks: 60 | Periodic battery updates | Disconnected | 60 chunk files |
 | 7. Reconnect | BLE icon brightens | `"BLE reconnected"` | Connected | / |
-| 8. Stop session | REC dot disappears | `"Session finalized"` | Status=0x08 | metadata.bin updated |
-| 9. Finalize | Status: "OK" or "Idle" | `"Session closed"` | Status=0x08 | Final metadata |
+| 8. Stop session | REC dot disappears | `"Session finalized"` | Recording: OFF | metadata.bin updated |
+| 9. Finalize | Status: "OK" or "Idle" | `"Session closed"` | Recording: OFF | Final metadata |
 | 10. Power off | Display blank/off | — | — | All files intact |
 
 ### Test 3e.2 — Audio File Validation
@@ -351,7 +385,7 @@ Flat line, no energy at any frequency
 | 3a.2 SD Mount | Mount log visible, folder exists | No mount log or error |
 | 3a.3 Write/Read | Files on SD, correct sizes | Empty or missing files |
 | 3a.4 Persistence | Session IDs increment across boots | IDs reset to 1 |
-| 3b.1 BLE Discoverable | "Omigotchi" appears in nRF Connect | Not found |
+| 3b.1 App Discovery | "Omigotchi" appears in Omi app | Not found |
 | 3b.2 DeviceStatus | Status bytes change on REC | No change |
 | 3b.3 BatteryLevel | Voltage updates every ~10s | No updates or constant 0 |
 | 3b.4 START_SESSION | SD folder created | No folder created |
@@ -374,8 +408,8 @@ For a fast check that everything is wired:
 1. Flash firmware
 2. Watch serial for: `"All threads started"`
 3. Check display: title visible, bars present
-4. nRF Connect: see "Omigotchi"
-5. Send START_SESSION → wait 10s → STOP_SESSION
+4. Omi app: discover device → connect
+5. App: Start Recording → wait 10s → Stop Recording
 6. Extract `chunk_00001.bin` → Audacity @ 16kHz
 7. **Should hear 440Hz tone** → if yes, pipeline works
 
