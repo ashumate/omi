@@ -73,27 +73,28 @@ The Omi app expects `19B10000-E8F2-537E-4F6C-D104768A1214` (CV1 pendant service)
 
 ---
 
-## Audio Pipeline
+### Audio Pipeline
 
 ```
-BTN_A tap ──▶ State: IDLE→RECORDING or RECORDING→IDLE
-                    │
-PDM Mic (16kHz, 16-bit) ──┐
+USR1 (BTN_A) tap ──▶ State: IDLE→RECORDING or RECORDING→IDLE
+                         │
+DMIC Mic (16kHz, 16-bit) ──┐
 Sine Wave (440Hz) ────────┘
-                    │
-                    ▼
-            Audio Ring Buffer (8KB)
-                    │
-                    ▼
-            Flush every 60 seconds
-                    │
-                    ▼
-        /OMIGOTCHI/RECORDING_001.omd  (raw 16-bit PCM, ~720KB)
-        /OMIGOTCHI/RECORDING_002.omd
-        ...
+                         │
+                         ▼
+                 Audio Ring Buffer (32 KB / 1 second)
+                         │
+                         ▼
+                 Write continuously to SD
+                 Saved every 5 seconds (not 60s)
+                         │
+                         ▼
+         /OMIGOTCHI/RECORDING_001.omd  (raw 16-bit PCM, 1.92 MB)
+         /OMIGOTCHI/RECORDING_002.omd
+         ...
 ```
 
-### File Format (`.omd` — 60-second PCM files)
+### File Format (`.omd` — 60-second PCM files, 1.92 MB each)
 
 ```
 RECORDING_001.omd
@@ -109,6 +110,7 @@ RECORDING_001.omd
 │   reserved (6B)
 ├── Audio Data:
 │   16000 samples/sec × 2 bytes/sample × 1 channel × 60 sec = 1,920,000 bytes
+│   Written continuously, saved every 5 seconds (not once per minute)
 └── Footer (4 bytes):
     checksum: CRC32 of header + audio (4B)
 ```
@@ -210,46 +212,38 @@ omi/firmware/devkit/prj_xiao_147_omigotchi/
 
 ## Implementation Order (Follow This Sequence)
 
-### Phase 3a — Configuration & SD Card (START HERE)
-1. Update `prj_omigotchi.conf` — Add FATFS, disk access, increase heap to 8192
-2. Update `xiao_147_omigotchi.overlay` — Add SD card SPI on D6, enable BTN_A
-3. Create `src/sd_manager.c` + `src/sd_manager.h` — SD init, FATFS mount, session creation
-4. Build & verify SD card mounts at boot
-5. Test: create file on SD, write/read bytes
+### Phase 3a — Configuration & SD Card (DONE — Phase 2)
+Claude's local branch has:
+- `west build` (no `--shield`) — shield is newer than SDK
+- FATFS SD card mounted at boot
+- 1-second (32 KB) ring buffer
+- 60-second `.omd` files, written continuously, saved every 5s
+- USR1 button: start/stop recording, tone or mic
+- File numbering continues from highest after restart
+- Mic failure / no card / early stop: handled
+
+**Remaining Phase 3 tests (listed below in tracker)**
 
 ### Phase 3b — BLE GATT (Omi App UUIDs) + PDM
-6. **Pre-flight BLE test** — Flash minimal BLE-only build, verify "Omigotchi" appears in nRF Connect
-7. Update `omi_protocol.h` — Change UUIDs to `19B10000-...`, add status flags
-8. Implement `omi_protocol.c` — Register `19B10000` service with audio data, codec, and status characteristics
-9. Test BLE with nRF Connect (service discoverable, characteristics readable/writable)
-10. **Implement PDM driver** in `audio.c`:
-    - Use `NRFX_PDM` peripheral (overlay already has `&pdm0 { status = "okay"; }`)
-    - Double buffer: A (3200B) / B (3200B) for 16kHz mono, 16-bit
-    - Callback: `pdm_callback()` copies samples to ring buffer
-    - Config: 16000Hz, PDM_EDGE_CLK_ACTIVE_HIGH, PDM_WORD_LENGTH_16
-11. **Implement sine wave test tone** (440Hz) in `audio.c`:
-    - `generate_sine_wave()` produces 1600 samples/frame at 16kHz
-    - During PDM testing, toggle between sine wave and real PDM
-12. Test: play `.omd` file in Audacity → should hear 440Hz tone (or real mic)
 
-### Phase 3c — Tap-to-Record + 60s Files
-13. Wire BTN_A in `main.c` — tap to start/stop recording
-14. Implement 60-second file recording:
-    - On BTN_A press: create `RECORDING_XXX.omd`, write header
-    - Ring buffer flushes to file every 60 seconds
-    - On BTN_A press again or timeout: close file, write footer
-15. Verify: record 60 seconds, extract `.omd`, play in Audacity
+Claude has already built PDM→SD and it works. BLE works in a separate test image. What remains:
 
-### Phase 3d — Status Display
-16. Create `src/display_status.c` + `src/display_status.h`
-17. Status bar, battery bars, memory bar, SD bar, recording dot, BLE icon
-18. All drawn with existing `fb_set_pixel()` — no bitmap sprites needed
-19. Wire status flags from all subsystems
+6. **Pre-flight BLE test** — Flash minimal BLE-only build, verify "Omigotchi" appears in nRF Connect / LightBlue
+7. **GATT with `19B10000` UUIDs** in main firmware (not just test image)
+8. **Live streaming** on `19B10001` with Omi's 3-byte packet header (Phase 4, not Phase 3)
+9. **Standard Battery Service** `0x180F` in percent (not custom `19B20004` in mV)
+10. **Device Information Service** `0x180A` (Phase 4 — needs model name `OmiGotchi DevKit` and FW rev ≥3.0.20)
 
-### Phase 3e — Battery Monitor
-20. Update `board.c` — Real `board_read_battery_mv()` (10-bit, 0.6V ref, divisor 3.0)
-21. Real `board_is_charging()` using GPIO
-22. Wire to Battery Service + display
+### Phase 3c — Status Display
+
+Claude's status screen runs without errors but needs visual review. The screen does NOT have:
+- Title "OMI GOTCHI"
+- Session numbers
+- Current recording state indicators
+
+### Phase 3d — Battery Monitor
+
+Battery read code is written but not connected to real battery. No charging detection tested.
 
 ### Phase 3f — Integration & Clean Up
 23. Simplify `main.c` — remove social_battery refs, use new status flags
@@ -259,61 +253,77 @@ omi/firmware/devkit/prj_xiao_147_omigotchi/
 
 ---
 
-## Memory Budget (Critical — Stay Within Limits)
+## Memory Budget (Current — Claude's Build)
 
 ```
-FRAMEBUFFER (5bpp):       55,040 B  — FIXED
-CHUNKED SPI BUFFER:       11,008 B  — reduced from 110KB (32 rows × 172 × 2 bytes)
-BLE STACK (Zephyr BT):    ~20,000 B
-FATFS BUFFERS:            12,288 B  — CONFIG_FATFS_DISK_CACHE_SIZE=12K
-AUDIO RING BUFFER:         8,192 B  — 8KB static
-PDM DOUBLE BUFFER:         6,400 B  — 2 × 1600 samples × 2 bytes
-GATT TABLES:              ~2,000 B  — 19B10000 service + 4 chars + BAS
-APP HEAP:                 8,192 B   — CONFIG_HEAP_MEM_POOL_SIZE=8192
-KERNEL/BSS/NONINIT:       ~30,000 B
-──────────────────────────────────────
-TOTAL:                    ~153,120 B  (58% of 256KB)
-HEADROOM:                 ~109,024 B  (42%)
+RAM: 210 KB of 788 KB flash, 178 KB of 256 KB RAM used
+Free RAM: ~78 KB
 ```
+
+**Key memory items:**
+- Framebuffer (5bpp): ~55KB
+- Ring buffer: 32KB (1 second)
+- DMIC double buffer: ~6-8KB
+- BLE stack + GATT tables: ~20-25KB
+- FATFS buffers: ~12KB
+- Kernel/BSS/non-init: varies
 
 ---
 
-## PDM Driver Reference
+## DMIC Driver Reference (Zephyr, Not NRFX_PDM)
 
-The XIAO 1.47" board has PDM0 enabled in the overlay:
-```dts
-&pdm0 {
-    status = "okay";
-    pinctrl-0 = <&pdm0_default>;
-    pinctrl-1 = <&pdm0_sleep>;
-    pinctrl-names = "default", "sleep";
-};
-```
+The XIAO 1.47" board has PDM0 enabled in the overlay. Zephyr uses the **DMIC** API (not `zephyr/drivers/pdm.h`).
 
-Key Zephyr PDM API (NRFX_PDM):
+Key Zephyr DMIC API:
 ```c
-#include <zephyr/drivers/pdm.h>
+#include <zephyr/drivers/dmic.h>
 
-const struct device *pdm = device_get_binding("PDM_0");
-struct pdm_config cfg = {
-    .frequency = 16000,
-    .edge = PDM_EDGE_CLK_ACTIVE_HIGH,
-    .mode = PDM_MODE_STEREO,
-    .word_length = PDM_WORD_LENGTH_16,
-    .clkspersample = PDM_CLKSPERSAMPLE_80,
-    .gain = {0, 0},
+const struct device *dmic = device_get_binding("DMIC_0");
+
+struct dmic_config cfg = {
+    .clk = DMIC_CLK_FREQ_1_024_MHZ,
+    .data = DMIC_DATA_LEFT,
+    .channel = {
+        {
+            .gain = DMIC_GAIN_12_DB,
+            .port = {
+                .pdms = 0x01,  // PDM data on P0.03
+            },
+        },
+    },
 };
-pdm_configure(pdm, &cfg);
-pdm_buffer_setup(pdm, buf_a, size_a, buf_b, size_b);
-pdm_callback_set(pdm, callback_fn);
-pdm_start(pdm);
-pdm_stop(pdm);
+dmic_configure(dmic, DMIC_CFG_CLOCK, &cfg);
+
+/* Double buffer for continuous capture */
+dmic_buffer_setup(dmic, buf_a, size_a, buf_b, size_b);
+dmic_callback_set(dmic, callback_fn);
+dmic_start(dmic);
+dmic_stop(dmic);
 ```
 
-## BTN_A Pin Reference
-- D19 = P1.15 = GPIO 47
-- Config: `gpio_pin_configure(port, 47, GPIO_INPUT | GPIO_PULL_UP)`
-- Tap detection: edge interrupt or debounce in main loop
+Configuration from overlay:
+```dts
+&dmic0 {
+    status = "okay";
+    pinctrl-0 = <&dmic0_default>;
+    pinctrl-names = "default";
+};
+```
+
+## Pin Map (Actual Board — Not Brief's Pins)
+
+| Component | Zephyr Node | Signal | Pin |
+|---|---|---|---|
+| LCD (JD9853A) | `&spi3` | SPI3 | CS=P1.11, DC=P1.10, Reset=P0.28 |
+| AXS5106L Touch | `&i2c1` | I2C1 @ 0x63 | SCL=D11, SDA=D12 |
+| PDM Mic | `&pdm0` | CLK+DATA | **CLK=P0.02**, **DATA=P0.03** |
+| SD Card | `&spi3` | SPI3 | **CS=P1.11** (share with LCD) |
+| USR1 (BTN_A) | — | User button | **P1.07** |
+| USR2 (BTN_B) | — | User button | **P0.10** (shared with NFC) |
+| Alive LED | `led2` | GPIO | P0.20 |
+| Battery | ADC0 | 10-bit, 0.6V ref | ADC channel 0 |
+
+> ⚠️ **Critical:** Brief's original pin numbers were wrong. Mic is P0.02/P0.03 (not P0.03/P0.04). SD CS is P1.11 (not P0.06). USR1 is P1.07 (not P1.15). Use Zephyr nodes, not pin numbers.
 
 ---
 
@@ -334,12 +344,13 @@ pdm_stop(pdm);
 2. `src/display/display.h` — Display API
 3. `OMI_CORE_ARCHITECTURE.md` — Full spec
 4. `omi/firmware/devkit/src/transport.c` — Reference for 19B10000 GATT service (CV1 pendant)
-5. `prj_omigotchi.conf` — Current config (add FATFS)
-6. `xiao_147_omigotchi.overlay` — Device tree (add SD SPI + BTN_A)
-7. `src/omi_protocol.c` — Stub (replace with 19B10000 GATT)
-8. `src/main.c` — Current threading model
-9. `src/audio.c` — Current stub (add ring buffer + PDM)
-10. `src/board.c` — Current stub (add real ADC)
+5. `src/audio.c` — Claude's DMIC implementation (read to understand current approach)
+6. `src/main.c` — Claude's threading model (read to understand current state machine)
+7. `src/board.c` — Battery read code
+8. `src/fault.c` — Fault handling
+9. `prj_omigotchi.conf` — Current config (Zephyr-specific flags)
+10. `xiao_147_omigotchi.overlay` — Device tree (Zephyr nodes, not pin numbers)
+11. `src/social_battery.c` — Logic exists, deferred to Phase 4
 
 ---
 
@@ -360,14 +371,18 @@ If build fails:
 
 ## Notes for the Agent
 
-- **The display driver is WORKING** and should NOT be modified beyond adding display_status.c
+- **The display driver is WORKING** and should NOT be modified beyond adding status indicators
 - **The touch driver is WORKING** but NOT USED in Phase 3 — keep touch.c untouched
 - **Use 19B10000 UUIDs** (Omi app's service) — not 19B20000
-- **Tap-to-record via BTN_A** — physical button, not app command
+- **Tap-to-record via USR1 (BTN_A on P1.07)** — physical button, not app command
 - **60-second `.omd` files** — raw PCM 16-bit, one file per recording session
 - **SD is primary storage** — no BLE audio streaming in this phase
-- **Sine wave test tone** bridges the gap until PDM works
+- **Zephyr DMIC API** — not `zephyr/drivers/pdm.h` or NRFX_PDM
+- **1-second ring buffer (32KB)** — not 8KB (8KB = 0.25s, too short for card delays)
+- **Continuous write to SD** — not flush every 60s; saved every 5s
 - **Pre-flight BLE test** must pass before adding audio/SD complexity
-- The user is NOT an embedded developer — all code should be well-commented and correct the first time
-- The board target `xiao_nrf52840_plus` requires NCS main (Zephyr 4.5+) — current SDK may be too old
-- PDM test: record for 60 seconds, extract `.omd` file, play in Audacity @ 16kHz mono signed 16-bit
+- **Build without `--shield`** — shield is newer than SDK; use `west build` then copy UF2
+- **Pin map:** Mic=P0.02/P0.03, USR1=P1.07, SD CS=P1.11 (all differ from brief's first attempt)
+- **File size:** 1.92 MB per 60-second file (not 720 KB)
+- **Tone amplitude:** ±8000 (not ±16000) — intentional design for headroom
+- Claude's local branch `29820dc1` has the working code — fetch/pull it before working on firmware
